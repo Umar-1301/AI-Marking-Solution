@@ -99,8 +99,9 @@ function Home() {
           sessionStorage.removeItem('markSchemeJobId')
           setActiveJobId(null)
           setProgress(100)
-          if (job.hasMultipleQuestions) navigate(`/select-question/${job.lessonId}`)
-          else navigate(`/student-marking/${job.lessonId}`)
+          // Every lesson goes through the picker, even single-question
+          // papers: the teacher confirms the question wording before marking.
+          navigate(`/select-question/${job.lessonId}`)
           return
         }
         if (job.status === 'failed') {
@@ -136,11 +137,9 @@ function Home() {
       setError(null)
       try {
         const result = await reuseMarkScheme(selectedLesson.id, selectedClassId)
-        if (result.has_multiple_questions) {
-          navigate(`/select-question/${result.id}`)
-        } else {
-          navigate(`/student-marking/${result.id}`)
-        }
+        // Every lesson goes through the picker, even single-question papers:
+        // the teacher has to confirm the question wording before marking.
+        navigate(`/select-question/${result.id}`)
       } catch (err) {
         setError(err.message)
       } finally {

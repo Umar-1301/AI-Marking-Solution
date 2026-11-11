@@ -170,7 +170,7 @@ const SQL_LESSON_CLASS_CHECK = `
 // (GET /:id/ocr, GET /:id/questions) rather than each running its own query.
 const SQL_LESSON_OCR_TEXT = `
     SELECT t.ocr_text, t.structured_scheme, t.thread_extraction,
-           t.selected_question_index
+           t.selected_question_index, t.confirmed_question_text
     FROM dbo.teacher_ocr AS t
     JOIN dbo.lessons AS l ON t.lesson_id = l.id
     JOIN dbo.classes AS c ON l.class_id = c.id
@@ -220,19 +220,21 @@ export const lessonDb = {
             intParam('teacherId', teacherId),
         ])).recordset[0],
 
-    // Saves which question index the teacher selected for a multi-question paper.
-    // Ownership enforced via the same lessons -> classes -> teacher_id join used
+    // Saves which question the teacher selected and the question wording they
+    // confirmed for it. Ownership enforced via the same lessons -> classes -> teacher_id join used
     // everywhere else in this file, not just trusted from the request.
-    updateSelectedQuestion: async (lessonId, teacherId, index, e = pool) =>
+    updateSelectedQuestion: async (lessonId, teacherId, index, questionText, e = pool) =>
         exec(e, `
             UPDATE t
-            SET t.selected_question_index = @index
+            SET t.selected_question_index = @index,
+                t.confirmed_question_text = @questionText
             FROM dbo.teacher_ocr AS t
             JOIN dbo.lessons AS l ON t.lesson_id = l.id
             JOIN dbo.classes AS c ON l.class_id = c.id
             WHERE l.id = @lessonId AND c.teacher_id = @teacherId
         `, [
             intParam('index', index),
+            textParam('questionText', 2000, questionText),
             intParam('lessonId', lessonId),
             intParam('teacherId', teacherId),
         ]),
@@ -524,6 +526,7 @@ export const markingJobDb = {
                     mj.student_id,
                     mj.status,
                     mj.attempt_count,
+                    mj.marking_attempt_count,
                     mj.error_message,
                     mj.queued_at,
                     mj.processing_at,
@@ -545,6 +548,7 @@ export const markingJobDb = {
                 student_id,
                 status,
                 attempt_count,
+                marking_attempt_count,
                 error_message,
                 queued_at,
                 processing_at,
@@ -577,7 +581,8 @@ export const markingJobDb = {
                 recovery_enqueued_at = NULL,
                 error_message = N'Previous student marking attempt stopped responding',
                 updated_at = SYSUTCDATETIME()
-            WHERE status IN (N'processing', N'marking')
+            WHERE (status = N'processing'
+                   OR (status = N'marking' AND ocr_id IS NULL))
               AND (lease_expires_at <= SYSUTCDATETIME()
                    OR attempt_deadline_at <= SYSUTCDATETIME())
         `, [intParam('maxAttempts', STUDENT_MARKING_MAX_ATTEMPTS)]),
@@ -789,12 +794,15 @@ export const markSchemeJobDb = {
             return true
         }),
 
-    finishAttemptWithError: async (jobId, attemptId, message) =>
+    // final: fail the job now instead of re-queueing it while attempts
+    // remain -- for a file the checks rejected, which no retry can fix.
+    finishAttemptWithError: async (jobId, attemptId, message, { final = false } = {}) =>
         (await exec(pool, `
             UPDATE dbo.mark_scheme_jobs
-            SET status = CASE WHEN attempt_count >= @maxAttempts THEN N'failed' ELSE N'queued' END,
+            SET status = CASE WHEN attempt_count >= @maxAttempts OR @final = 1
+                    THEN N'failed' ELSE N'queued' END,
                 owner_id = NULL, attempt_id = NULL, lease_expires_at = NULL,
-                recovery_due_at = CASE WHEN attempt_count >= @maxAttempts
+                recovery_due_at = CASE WHEN attempt_count >= @maxAttempts OR @final = 1
                     THEN NULL ELSE SYSUTCDATETIME() END,
                 recovery_enqueued_at = NULL,
                 error_message = @message, updated_at = SYSUTCDATETIME()
@@ -805,6 +813,7 @@ export const markSchemeJobDb = {
             uuidParam('jobId', jobId), uuidParam('attemptId', attemptId),
             textParam('message', 500, message),
             intParam('maxAttempts', MARK_SCHEME_MAX_ATTEMPTS),
+            intParam('final', final ? 1 : 0),
         ])).recordset[0]?.status,
 
     recoverExpiredAttempts: async () =>
@@ -1053,6 +1062,22 @@ export const classDb = {
     // Delete the student and their derived data in foreign-key-safe order.
     deleteStudent: async (studentId) =>
         inTransaction(async (transaction) => {
+            // Teacher reviews and blind-check picks reference the student.
+            await exec(transaction, `
+                DELETE FROM dbo.mark_reviews WHERE student_id = @studentId;
+                DELETE FROM dbo.review_blind_picks WHERE student_id = @studentId;
+            `, [intParam('studentId', studentId)])
+
+            // Marking jobs reference the student without ON DELETE CASCADE, so
+            // a student who had ever been queued for marking could not be
+            // deleted. Their OCR try records (marking_ocr_tries) cascade from
+            // the job. A job still in flight loses its row, so the worker's
+            // attempt-fenced writes stop matching and nothing is saved.
+            await exec(transaction, `
+                DELETE FROM dbo.marking_jobs
+                WHERE student_id = @studentId
+            `, [intParam('studentId', studentId)])
+
             await exec(transaction, `
                 DELETE FROM dbo.marking_results
                 WHERE student_id = @studentId
@@ -1081,4 +1106,143 @@ export const classDb = {
     // Execute fn atomically. fn receives an mssql Transaction which can be
     // passed unchanged to any accessor's optional executor argument.
     transaction: (fn) => inTransaction(fn),
+}
+
+const nullableIntParam = (name, value) =>
+    value === null || value === undefined ? { name, type: sql.Int, value: null } : intParam(name, value)
+
+const nullableDecimalParam = (name, value) => {
+    if (value !== null && value !== undefined && !Number.isFinite(value)) {
+        throw new TypeError(`${name} must be a number or null`)
+    }
+    return { name, type: sql.Decimal(6, 3), value: value ?? null }
+}
+
+// Every query is scoped to the teacher's own classes, same join as getResults.
+const SQL_REVIEW_RESULTS = `
+    SELECT mr.id AS result_id, mr.student_id, s.student_name,
+           mr.student_grade, mr.final_result, mr.marked_at,
+           r.id AS review_id, r.review_mode, r.outcome, r.teacher_level,
+           r.teacher_mark, r.reason_codes, r.reviewed_at,
+           CASE WHEN p.id IS NULL THEN 0 ELSE 1 END AS blind_pick
+    FROM dbo.marking_results AS mr
+    JOIN dbo.lessons AS l ON l.id = mr.lesson_id
+    JOIN dbo.classes AS c ON c.id = l.class_id
+    JOIN dbo.students AS s ON s.id = mr.student_id
+    LEFT JOIN dbo.mark_reviews AS r ON r.marking_result_id = mr.id
+    LEFT JOIN dbo.review_blind_picks AS p
+        ON p.lesson_id = mr.lesson_id AND p.student_id = mr.student_id
+    WHERE mr.lesson_id = @lessonId AND c.teacher_id = @teacherId
+`
+
+// Teacher reviews of marked essays (see mark_reviews in db/schema.sql).
+export const reviewDb = {
+    listResults: async (lessonId, teacherId, e = pool) =>
+        (await exec(e, SQL_REVIEW_RESULTS, [
+            intParam('lessonId', lessonId),
+            intParam('teacherId', teacherId),
+        ])).recordset,
+
+    getResult: async (lessonId, studentId, teacherId, e = pool) =>
+        (await exec(e, `${SQL_REVIEW_RESULTS} AND mr.student_id = @studentId`, [
+            intParam('lessonId', lessonId),
+            intParam('teacherId', teacherId),
+            intParam('studentId', studentId),
+        ])).recordset[0],
+
+    // Picks the lesson's blind-check essays once, the first time it is asked
+    // with enough marked essays. chooseStudentIds(markedStudentIds) returns
+    // the ones to pick (possibly none, e.g. too few essays yet). Locked so two
+    // requests at once can't both pick.
+    ensureBlindPicks: async (lessonId, teacherId, chooseStudentIds) =>
+        inTransaction(async (transaction) => {
+            const existing = (await exec(transaction, `
+                SELECT p.student_id
+                FROM dbo.review_blind_picks AS p WITH (UPDLOCK, HOLDLOCK)
+                JOIN dbo.lessons AS l ON l.id = p.lesson_id
+                JOIN dbo.classes AS c ON c.id = l.class_id
+                WHERE p.lesson_id = @lessonId AND c.teacher_id = @teacherId
+            `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset
+            if (existing.length > 0) return existing.map(row => row.student_id)
+
+            const marked = (await exec(transaction, `
+                SELECT mr.student_id
+                FROM dbo.marking_results AS mr
+                JOIN dbo.lessons AS l ON l.id = mr.lesson_id
+                JOIN dbo.classes AS c ON c.id = l.class_id
+                WHERE mr.lesson_id = @lessonId AND c.teacher_id = @teacherId
+            `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset
+            const picked = chooseStudentIds(marked.map(row => row.student_id))
+            for (const studentId of picked) {
+                await exec(transaction, `
+                    INSERT INTO dbo.review_blind_picks (lesson_id, student_id)
+                    VALUES (@lessonId, @studentId)
+                `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])
+            }
+            return picked
+        }),
+
+    // Insert or update the review of one marking result. A blind review is
+    // locked once saved: editing it after the suggestion was revealed would
+    // make it no longer blind. Returns { locked: true } in that case.
+    saveReview: async (review) =>
+        inTransaction(async (transaction) => {
+            const existing = (await exec(transaction, `
+                SELECT id, review_mode
+                FROM dbo.mark_reviews WITH (UPDLOCK, HOLDLOCK)
+                WHERE marking_result_id = @resultId
+            `, [intParam('resultId', review.resultId)])).recordset[0]
+            if (existing?.review_mode === 'blind') return { locked: true }
+
+            const params = [
+                intParam('resultId', review.resultId),
+                intParam('lessonId', review.lessonId),
+                intParam('studentId', review.studentId),
+                intParam('teacherId', review.teacherId),
+                textParam('reviewMode', 10, review.reviewMode),
+                textParam('outcome', 10, review.outcome),
+                nullableTextParam('schemeKey', 32, review.engine.schemeKey),
+                nullableTextParam('combineMode', 20, review.engine.combineMode),
+                nullableIntParam('runsPerThread', review.engine.runsPerThread),
+                nullableDecimalParam('fineScore', review.engine.fineScore),
+                nullableIntParam('engineLevel', review.engine.level),
+                intParam('engineMark', review.engine.mark),
+                intParam('engineMaxMark', review.engine.maxMark),
+                textParam('engineMarkedAt', 30, review.engine.markedAt),
+                intParam('teacherLevel', review.teacherLevel),
+                nullableIntParam('teacherMark', review.teacherMark),
+                nullableTextParam('reasonCodes', 200, review.reasonCodes.length ? review.reasonCodes.join(',') : null),
+                nullableIntParam('secondsSpent', review.secondsSpent),
+            ]
+            if (existing) {
+                await exec(transaction, `
+                    UPDATE dbo.mark_reviews SET
+                        teacher_id = @teacherId, outcome = @outcome,
+                        teacher_level = @teacherLevel, teacher_mark = @teacherMark,
+                        reason_codes = @reasonCodes,
+                        -- Time adds up across visits; a save without a time keeps the total.
+                        seconds_spent = CASE WHEN @secondsSpent IS NULL THEN seconds_spent
+                                             ELSE ISNULL(seconds_spent, 0) + @secondsSpent END,
+                        reviewed_at = CONVERT(VARCHAR(19), SYSUTCDATETIME(), 120)
+                    WHERE id = @reviewId
+                `, [...params, intParam('reviewId', existing.id)])
+            } else {
+                await exec(transaction, `
+                    INSERT INTO dbo.mark_reviews (
+                        marking_result_id, lesson_id, student_id, teacher_id,
+                        review_mode, outcome, scheme_key, engine_combine_mode,
+                        engine_runs_per_thread, engine_fine_score, engine_level,
+                        engine_mark, engine_max_mark, engine_marked_at,
+                        teacher_level, teacher_mark, reason_codes, seconds_spent
+                    ) VALUES (
+                        @resultId, @lessonId, @studentId, @teacherId,
+                        @reviewMode, @outcome, @schemeKey, @combineMode,
+                        @runsPerThread, @fineScore, @engineLevel,
+                        @engineMark, @engineMaxMark, @engineMarkedAt,
+                        @teacherLevel, @teacherMark, @reasonCodes, @secondsSpent
+                    )
+                `, params)
+            }
+            return { locked: false, mode: existing ? 'updated' : 'created' }
+        }),
 }

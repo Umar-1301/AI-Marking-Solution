@@ -3,8 +3,18 @@ import multer from 'multer'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { lessonDb, markingDb, markingJobDb, classDb } from '../db/index.js'
-import { makeFileSecurity } from '../middleware/fileSecurity.js'
+import config from '../config/index.js'
+import { lessonDb, markingDb, markingJobDb, classDb, reviewDb } from '../db/index.js'
+import {
+    checkSummary,
+    checkedMarks,
+    chooseBlind,
+    levelsFor,
+    selectedQuestionExtraction,
+    wrongQuestionNotes,
+} from '../services/reviewService.js'
+import { teacherFacingEnvelope, teacherFacingResult } from '../services/teacherFacing.js'
+import { makeFileSecurity, validateFilename } from '../middleware/fileSecurity.js'
 import { makeValidateFile } from '../middleware/validateFile.js'
 import { getOcrFromAI, getMarkFromAIWithSchemeText } from '../services/aiService.js'
 import { sanitiseOcrText } from '../middleware/inputSecurity.js'
@@ -20,8 +30,8 @@ import {
 } from '../logging/markingLogger.js'
 import {
     generateUploadUrl,
-    findStudentUpload,
     downloadStudentWork,
+    findStudentUpload,
 } from '../services/blobService.js'
 import { sendStudentMarkingRequest } from '../services/queueService.js'
 import { selectedDescriptorThreads } from '../services/descriptorThreadMap.js'
@@ -145,6 +155,10 @@ router.get('/:id/questions', async (req, res, next) => {
             question_number: q.question_number,
             marks: q.marks,
             description: q.description,
+            // The mark scheme's own printed wording, or null when it doesn't
+            // print one -- the picker pre-fills the confirm box from this.
+            question_text: typeof q.question_text === 'string'
+                && q.question_text !== 'value not found' ? q.question_text : null,
         }))
 
         res.json({ paper_type: paperType, questions: questionsList })
@@ -153,17 +167,24 @@ router.get('/:id/questions', async (req, res, next) => {
     }
 })
 
-// PATCH /lessons/:id/select-question — store which question from a multi-question
-// paper this lesson marks. Ownership is enforced inside updateSelectedQuestion,
+// PATCH /lessons/:id/select-question — store which question this lesson marks
+// and the question wording the teacher confirmed for it. Ownership is enforced inside updateSelectedQuestion,
 // via the same lessons -> classes -> teacher_id join every other lessonDb method uses.
 router.patch('/:id/select-question', async (req, res, next) => {
     try {
         const lessonId = parseInt(req.params.id)
-        const { selectedQuestionIndex } = req.body
+        const { selectedQuestionIndex, questionText } = req.body
         if (selectedQuestionIndex === undefined || selectedQuestionIndex === null) {
             return res.status(400).json({ error: 'selectedQuestionIndex is required' })
         }
-        await lessonDb.updateSelectedQuestion(lessonId, req.user.id, selectedQuestionIndex)
+        const trimmedQuestion = typeof questionText === 'string' ? questionText.trim() : ''
+        if (!trimmedQuestion) {
+            return res.status(400).json({ error: 'questionText is required' })
+        }
+        if (trimmedQuestion.length > 2000) {
+            return res.status(400).json({ error: 'questionText must be 2000 characters or fewer' })
+        }
+        await lessonDb.updateSelectedQuestion(lessonId, req.user.id, selectedQuestionIndex, trimmedQuestion)
         res.json({ ok: true })
     } catch (err) {
         next(err)
@@ -334,18 +355,39 @@ router.get('/:lessonId/results', async (req, res, next) => {
     try {
         const lessonId = parseInt(req.params.lessonId)
         const rows = await markingDb.getResults(lessonId, req.user.id)
-        const results = rows.map(r => ({
-            studentId: r.student_id,
-            markedAt: r.marked_at,
-            result: JSON.parse(r.student_grade),
-            aggregation: r.aggregation_result
-                ? JSON.parse(r.aggregation_result)
-                : null,
-            finalResult: r.final_result
-                ? JSON.parse(r.final_result)
-                : null,
-        }))
-        res.json({ results })
+        // With teacher review on, the blind checks are picked before any mark
+        // is shown, and a blind-check essay is left out until the teacher has
+        // reviewed it, so its mark can't be seen here first. checks says which
+        // essays still need the teacher's eye, and why (reviewService.checkReasons).
+        let reviewAvailable = false
+        let blindPending = []
+        let checks = null
+        let checked = {}
+        if (config.TEACHER_REVIEW_ENABLED) {
+            const ocrRow = await lessonDb.getOcrText(lessonId, req.user.id)
+            const levels = ocrRow ? levelsFor(selectedQuestionExtraction(ocrRow)) : null
+            reviewAvailable = Boolean(levels)
+            if (reviewAvailable) await reviewDb.ensureBlindPicks(lessonId, req.user.id, chooseBlind)
+            const reviewRows = await reviewDb.listResults(lessonId, req.user.id)
+            blindPending = reviewRows.filter(r => r.blind_pick && !r.review_id).map(r => r.student_id)
+            checks = { ...checkSummary(reviewRows), wrongQuestion: wrongQuestionNotes(reviewRows) }
+            // The teacher's own level and mark, shown instead of the suggestion.
+            checked = checkedMarks(reviewRows, levels)
+        }
+        const results = rows
+            .filter(r => !blindPending.includes(r.student_id))
+            .map(r => ({
+                studentId: r.student_id,
+                markedAt: r.marked_at,
+                result: teacherFacingResult(JSON.parse(r.student_grade)),
+                aggregation: r.aggregation_result
+                    ? teacherFacingEnvelope(JSON.parse(r.aggregation_result))
+                    : null,
+                finalResult: r.final_result
+                    ? teacherFacingEnvelope(JSON.parse(r.final_result))
+                    : null,
+            }))
+        res.json({ results, blindPendingStudentIds: blindPending, reviewAvailable, checks, checked })
     } catch (err) {
         next(err)
     }
@@ -386,6 +428,7 @@ router.get('/:lessonId/job-status', async (req, res, next) => {
                 studentId: job.student_id,
                 status: job.status,
                 attemptCount: job.attempt_count,
+                markingAttemptCount: job.marking_attempt_count,
                 error: job.status === 'failed' ? job.error_message : null,
                 queuedAt: job.queued_at,
                 processingAt: job.processing_at,
@@ -411,6 +454,11 @@ router.post('/:lessonId/students/:studentId/upload-url', async (req, res, next) 
         if (!fileName || typeof fileName !== 'string' || fileName.length > 255) {
             return res.status(400).json({ error: 'fileName is required' })
         }
+        // The same filename rules as the upload middleware and the worker,
+        // applied before the upload instead of after it: the name becomes
+        // part of the Blob path and is checked again at marking.
+        const fileNameError = validateFilename(fileName)
+        if (fileNameError) return res.status(400).json({ error: fileNameError })
 
         const valid = await markingDb.validateStudent(studentId, lessonId, req.user.id)
         if (!valid) return res.status(404).json({ error: 'Student not found in this lesson' })
@@ -441,6 +489,8 @@ router.post('/:lessonId/mark-students', async (req, res, next) => {
         const scheme = await lessonDb.getOcrText(lessonId, teacherId)
         if (!scheme) return res.status(404).json({ error: 'Lesson not found' })
 
+        // Confirm ownership and that each student has an upload. The worker
+        // downloads and validates the file before OCR.
         const invalid = await Promise.all(studentIds.map(async studentId => {
             const valid = await markingDb.validateStudent(studentId, lessonId, teacherId)
             if (!valid) return studentId
@@ -451,6 +501,7 @@ router.post('/:lessonId/mark-students', async (req, res, next) => {
         if (missingId !== undefined) {
             return res.status(400).json({
                 error: `Student ${missingId} is not in this lesson or has no uploaded work`,
+                studentId: missingId,
             })
         }
 
@@ -527,11 +578,7 @@ router.post('/:lessonId/mark-student', async (req, res, next) => {
             })
         }
 
-        const upload = await findStudentUpload(
-            teacherId,
-            lessonId,
-            studentId
-        )
+        const upload = await findStudentUpload(teacherId, lessonId, studentId)
         if (!upload) {
             return res.status(404).json({
                 error: 'No uploaded work found for this student'

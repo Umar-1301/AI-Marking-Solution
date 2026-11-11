@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import serviceBusClient from './index.js'
-import { lessonDb, markingDb, markingJobDb } from './SQL/index.js'
+import { lessonDb, markingDb, markingJobDb, modelMarkingJobDb } from './SQL/index.js'
 import { findStudentUpload, downloadStudentWork } from './blob/index.js'
 import {
     getMarkFromAIWithSchemeText,
-    getMarkFromOcrText,
     getStudentOcrPdf,
 } from './services/aiService.js'
 import {
@@ -13,7 +12,9 @@ import {
 import { validateStudentFile } from './security/validateFile.js'
 import { buildOcrPdfChunks, mapOcrPagesToJobs } from './utils/pdfBatch.js'
 import { sanitizeAIResult } from './utils/sanitize.js'
-import { createSemaphore } from './utils/semaphore.js'
+import { cleanStudentOcr } from './security/ocrText.js'
+import { resolveScheme, resolveThreadExtraction } from './utils/markingContext.js'
+import { sendModelMarkingRequest } from './postOcrMarking.js'
 import {
     logInfo,
     logMarkStart,
@@ -42,45 +43,9 @@ const OCR_RETRY_LOCAL = MARKING_OCR_BATCH_SIZE > 1 &&
     Boolean(process.env.SQL_USER && process.env.SQL_PASSWORD) &&
     ['localhost', '127.0.0.1'].includes(process.env.SQL_SERVER)
 const WORKER_ID = randomUUID()
-const modelLimiter = createSemaphore(MARKING_MODEL_CONCURRENCY)
 
 function throwIfAborted(signal) {
     if (signal.aborted) throw signal.reason ?? new Error('Student marking attempt stopped')
-}
-
-function getSelectedQuestion(ocrRow) {
-    if (!ocrRow.structured_scheme) return null
-
-    let parsed
-    try { parsed = JSON.parse(ocrRow.structured_scheme) } catch { return null }
-
-    const questions = parsed.questions
-    if (!Array.isArray(questions) || questions.length === 0) return null
-
-    const index = ocrRow.selected_question_index ?? 0
-    return questions[index] ?? questions[0]
-}
-
-function resolveScheme(ocrRow) {
-    const question = getSelectedQuestion(ocrRow)
-    return question ? JSON.stringify(question) : ocrRow.ocr_text
-}
-
-function resolveThreadExtraction(ocrRow) {
-    if (!ocrRow.thread_extraction) return ''
-
-    let extractedThreads
-    try { extractedThreads = JSON.parse(ocrRow.thread_extraction) } catch { return '' }
-
-    const questions = extractedThreads?.questions
-    if (!questions || typeof questions !== 'object' || Array.isArray(questions)) return ''
-
-    const selectedQuestion = getSelectedQuestion(ocrRow)
-    const selectedQuestionNumber = selectedQuestion?.question_number
-    if (!selectedQuestionNumber) return ''
-
-    const selectedThreadExtraction = questions[selectedQuestionNumber]
-    return selectedThreadExtraction ? JSON.stringify(selectedThreadExtraction) : ''
 }
 
 export async function processMarkingRequest(job, attemptId, deadlineAt, signal) {
@@ -127,7 +92,10 @@ export async function processMarkingRequest(job, attemptId, deadlineAt, signal) 
         file,
         scheme,
         threadExtraction,
-        { signal, deadlineAt, jobId, attemptId }
+        {
+            questionText: ocrRow.confirmed_question_text ?? '',
+            signal, deadlineAt, jobId, attemptId,
+        }
     )
     logMarkAiReturned(job, Date.now() - aiStart)
     throwIfAborted(signal)
@@ -160,8 +128,6 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
     const { teacherId, lessonId } = batch[0]
     const ocrRow = await lessonDb.getOcrText(lessonId, teacherId)
     if (!ocrRow) throw new Error('Stored mark scheme not found for marking batch')
-    const scheme = resolveScheme(ocrRow)
-    const threadExtraction = resolveThreadExtraction(ocrRow)
 
     const prepared = await Promise.all(batch.map(async job => {
         try {
@@ -185,7 +151,11 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
     }))
     const entries = prepared.filter(Boolean)
     throwIfAborted(signal)
-    if (!entries.length) return { marked: 0, empty: 0, invalid: batch.length }
+    if (!entries.length) return { handedOff: 0, empty: 0, invalid: batch.length }
+
+    for (const { job, file } of entries) {
+        logInfo(`[STUDENT job=${job.jobId} attempt=${attemptId}] stage=ocr status=started pages=${file.pageCount}`)
+    }
 
     const chunks = await buildOcrPdfChunks(entries)
     const textByPage = new Map()
@@ -235,10 +205,21 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
         }
     }
     const { textByJob, emptyByJob } = mapOcrPagesToJobs(entries, textByPage)
+    for (const [jobId, text] of textByJob) {
+        const clean = cleanStudentOcr(text)
+        if (clean.trim()) textByJob.set(jobId, clean)
+        else {
+            textByJob.delete(jobId)
+            emptyByJob.add(jobId)
+        }
+    }
     if (!OCR_RETRY_LOCAL && emptyByJob.size) {
         throw new Error('Batch OCR returned empty student text')
     }
     logInfo(`Batch OCR complete: ${chunks.length} requests, ${textByJob.size} student texts, ${emptyByJob.size} empty files in ${Date.now() - ocrStarted} ms`)
+    for (const { job } of entries) {
+        logInfo(`[STUDENT job=${job.jobId} attempt=${attemptId}] stage=ocr status=${emptyByJob.has(job.jobId) ? 'empty' : 'verified'} characters=${textByJob.get(job.jobId)?.length ?? 0}`)
+    }
     throwIfAborted(signal)
 
     for (const { job } of entries.filter(({ job }) => emptyByJob.has(job.jobId))) {
@@ -249,46 +230,23 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
     }
 
     const validEntries = entries.filter(({ job }) => textByJob.has(job.jobId))
-    await Promise.all(validEntries.map(({ job }) => markingJobDb.markMarking(
-        job.jobId, attemptId, job.teacherId, job.lessonId, job.studentId
-    )))
-
-    let cursor = 0
-    const failures = []
-    async function markNext() {
-        while (cursor < validEntries.length) {
-            const { job, file } = validEntries[cursor++]
-            try {
-                throwIfAborted(signal)
-                const result = await modelLimiter.run(async () => {
-                    throwIfAborted(signal)
-                    logInfo(`Downstream model calls in flight: ${modelLimiter.active}/${MARKING_MODEL_CONCURRENCY}`)
-                    logMarkAiDispatched(job)
-                    const started = Date.now()
-                    const marked = await getMarkFromOcrText(
-                        textByJob.get(job.jobId), scheme, threadExtraction,
-                        { signal, deadlineAt }
-                    )
-                    logMarkAiReturned(job, Date.now() - started)
-                    return marked
-                }, signal)
-                throwIfAborted(signal)
-                await saveMarkingResult(job, attemptId, file, result)
-                pending.delete(job.jobId)
-            } catch (err) {
-                failures.push({ job, err })
-                logMarkFailed(job, err)
-            }
+    for (const { job, file } of validEntries) {
+        throwIfAborted(signal)
+        const ocrId = await modelMarkingJobDb.handoffOcr(
+            job, attemptId, file, textByJob.get(job.jobId)
+        )
+        pending.delete(job.jobId)
+        logInfo(`[STUDENT job=${job.jobId} attempt=${attemptId}] stage=ocr_stored status=complete ocr_id=${ocrId} characters=${textByJob.get(job.jobId).length}`)
+        try {
+            await sendModelMarkingRequest(job.jobId, 0)
+            await modelMarkingJobDb.markPublished(job.jobId)
+            logInfo(`[STUDENT job=${job.jobId}] stage=marking_queue status=published`)
+        } catch (err) {
+            // SQL is already committed; the worker recovery scan will resend.
+            logInfo(`[STUDENT job=${job.jobId}] stage=marking_queue status=publish_retry_pending error=${err.message}`)
         }
     }
-    await Promise.all(Array.from(
-        { length: Math.min(MARKING_MODEL_CONCURRENCY, validEntries.length) },
-        () => markNext()
-    ))
-    if (failures.length) {
-        throw new Error(`${failures.length} of ${batch.length} batch markings failed`)
-    }
-    return { marked: validEntries.length, empty: emptyByJob.size,
+    return { handedOff: validEntries.length, empty: emptyByJob.size,
         invalid: batch.length - entries.length }
 }
 
@@ -431,7 +389,7 @@ async function handleBatchMessage(receiver, message, retry = false) {
     logInfo(`Claimed OCR batch of ${batch.length} students for teacher ${job.teacherId}, lesson ${job.lessonId}`)
     try {
         const result = await runOwnedBatch(batch, attemptId)
-        logInfo(`Batch stored ${result.marked} results; ${result.empty} empty OCR jobs and ${result.invalid} invalid files isolated`)
+        logInfo(`Batch handed ${result.handedOff} cleaned OCR rows to model marking; ${result.empty} empty OCR jobs and ${result.invalid} invalid files isolated`)
         await settle(receiver, message, 'completeMessage')
     } catch (err) {
         logMarkFailed(job, err)
@@ -528,12 +486,18 @@ export function startMarkingWorker() {
         processError: async (args) => {
             logInfo(`Error receiving from "${QUEUE_NAME}": ${args.error.message}`)
         },
+    // Concurrency and lock renewal stay with the SQL-owned attempt model:
+    // MARKING_MAX_CONCURRENT global slots, MARKING_TIMEOUT_MS per attempt and
+    // MARKING_LOCK_RENEWAL_MS renewal. The specialist branch's separate
+    // MARKING_WORKER_CONCURRENCY and 30-minute renewal are not used; inside
+    // each essay the AI service runs its specialist calls in parallel, capped
+    // by its own OPENAI_MAX_IN_FLIGHT gate.
     }, { autoCompleteMessages: false,
         maxConcurrentCalls: MARKING_OCR_BATCH_SIZE > 1
-            ? MARKING_OCR_BATCH_CONCURRENCY + MARKING_MODEL_CONCURRENCY
+            ? MARKING_OCR_BATCH_CONCURRENCY
             : MARKING_MAX_CONCURRENT })
 
-    logInfo(`Subscribed to "${QUEUE_NAME}" — batch size ${MARKING_OCR_BATCH_SIZE}, OCR batch concurrency ${MARKING_OCR_BATCH_CONCURRENCY}, global model concurrency ${MARKING_MODEL_CONCURRENCY}.`)
+    logInfo(`Subscribed to "${QUEUE_NAME}" — batch size ${MARKING_OCR_BATCH_SIZE}, OCR batch concurrency ${MARKING_OCR_BATCH_CONCURRENCY}, per-teacher model slots ${MARKING_MODEL_CONCURRENCY}.`)
 
     if (OCR_RETRY_LOCAL) {
         const retryReceiver = serviceBusClient.createReceiver(OCR_RETRY_QUEUE_NAME, {

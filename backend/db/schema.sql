@@ -184,6 +184,18 @@ BEGIN
 END;
 GO
 
+-- Added later: the question wording the teacher confirmed for the selected
+-- question. Essay questions are often printed only on the question paper,
+-- not the mark scheme, so extraction can't be relied on to find them; the
+-- teacher confirms (or pastes) it before marking. NULL on lessons created
+-- before this existed -- marking falls back to the scheme's short summary.
+IF COL_LENGTH('dbo.teacher_ocr', 'confirmed_question_text') IS NULL
+BEGIN
+    ALTER TABLE dbo.teacher_ocr
+        ADD confirmed_question_text NVARCHAR(2000) NULL;
+END;
+GO
+
 /* ---- Asynchronous marking jobs ------------------------------------------ */
 -- One job per new mark scheme. The lesson is created only after OCR succeeds,
 -- so class_id and teacher_id identify the upload until lesson_id is available.
@@ -325,6 +337,11 @@ BEGIN
         attempt_id    UNIQUEIDENTIFIER NULL,
         attempt_count INT              NOT NULL
             CONSTRAINT DF_marking_jobs_attempt_count DEFAULT (0),
+        ocr_id        INT              NULL,
+        marking_attempt_count INT      NOT NULL
+            CONSTRAINT DF_marking_jobs_marking_attempt_count DEFAULT (0),
+        marking_dlq_pending BIT        NOT NULL
+            CONSTRAINT DF_marking_jobs_marking_dlq_pending DEFAULT (0),
         heartbeat_at  DATETIME2(3)     NULL,
         lease_expires_at DATETIME2(3) NULL,
         attempt_deadline_at DATETIME2(3) NULL,
@@ -333,7 +350,7 @@ BEGIN
         error_message NVARCHAR(500) NULL,
         CONSTRAINT PK_marking_jobs PRIMARY KEY (job_id),
         CONSTRAINT CK_marking_jobs_status
-            CHECK (status IN (N'queued', N'processing', N'marking', N'complete', N'failed'))
+            CHECK (status IN (N'queued', N'processing', N'marking_queued', N'marking', N'complete', N'failed'))
     );
 END;
 GO
@@ -359,6 +376,29 @@ IF COL_LENGTH('dbo.marking_jobs', 'attempt_count') IS NULL
     ALTER TABLE dbo.marking_jobs ADD attempt_count INT NOT NULL
         CONSTRAINT DF_marking_jobs_attempt_count DEFAULT (0);
 GO
+IF COL_LENGTH('dbo.marking_jobs', 'ocr_id') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD ocr_id INT NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'marking_attempt_count') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD marking_attempt_count INT NOT NULL
+        CONSTRAINT DF_marking_jobs_marking_attempt_count DEFAULT (0);
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'marking_dlq_pending') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD marking_dlq_pending BIT NOT NULL
+        CONSTRAINT DF_marking_jobs_marking_dlq_pending DEFAULT (0);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys
+               WHERE name = N'FK_marking_jobs_student_ocr'
+                 AND parent_object_id = OBJECT_ID(N'dbo.marking_jobs'))
+    ALTER TABLE dbo.marking_jobs ADD CONSTRAINT FK_marking_jobs_student_ocr
+        FOREIGN KEY (ocr_id) REFERENCES dbo.student_ocr(id) ON DELETE SET NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'UX_marking_jobs_ocr_id'
+                 AND object_id = OBJECT_ID(N'dbo.marking_jobs'))
+    CREATE UNIQUE INDEX UX_marking_jobs_ocr_id
+        ON dbo.marking_jobs (ocr_id) WHERE ocr_id IS NOT NULL;
+GO
 IF COL_LENGTH('dbo.marking_jobs', 'heartbeat_at') IS NULL
     ALTER TABLE dbo.marking_jobs ADD heartbeat_at DATETIME2(3) NULL;
 GO
@@ -381,7 +421,7 @@ IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_marking_jobs_st
            AND parent_object_id = OBJECT_ID(N'dbo.marking_jobs'))
     ALTER TABLE dbo.marking_jobs DROP CONSTRAINT CK_marking_jobs_status;
 ALTER TABLE dbo.marking_jobs ADD CONSTRAINT CK_marking_jobs_status CHECK (
-    status IN (N'queued', N'processing', N'marking', N'complete', N'failed')
+    status IN (N'queued', N'processing', N'marking_queued', N'marking', N'complete', N'failed')
 );
 GO
 
@@ -445,6 +485,79 @@ IF COL_LENGTH(N'dbo.marking_results', N'final_result') IS NULL
 BEGIN
     ALTER TABLE dbo.marking_results
     ADD final_result NVARCHAR(MAX) NULL;
+END;
+GO
+
+-- A teacher's review of one marked essay. Holds a snapshot of what the engine
+-- gave (so a review survives the essay being re-marked: re-marking deletes and
+-- re-inserts the marking_results row, which sets marking_result_id to NULL
+-- here rather than blocking or deleting the review). Never stores essay text.
+-- review_mode 'blind': the teacher chose a level before seeing the
+-- suggestion; those reviews are a held-out accuracy check and are kept out of
+-- calibration.
+IF OBJECT_ID(N'dbo.mark_reviews', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.mark_reviews (
+        id                     INT           IDENTITY(1,1) PRIMARY KEY,
+        marking_result_id      INT           NULL REFERENCES dbo.marking_results(id) ON DELETE SET NULL,
+        lesson_id              INT           NOT NULL REFERENCES dbo.lessons(id),
+        student_id             INT           NOT NULL REFERENCES dbo.students(id),
+        teacher_id             INT           NOT NULL REFERENCES dbo.teachers(id),
+        review_mode            NVARCHAR(10)  NOT NULL
+            CONSTRAINT CK_mark_reviews_mode CHECK (review_mode IN (N'normal', N'blind')),
+        outcome                NVARCHAR(10)  NOT NULL
+            CONSTRAINT CK_mark_reviews_outcome CHECK (outcome IN (N'confirmed', N'changed')),
+        scheme_key             NVARCHAR(32)  NULL,
+        engine_combine_mode    NVARCHAR(20)  NULL,
+        engine_runs_per_thread INT           NULL,
+        engine_fine_score      DECIMAL(6,3)  NULL,
+        engine_level           INT           NULL,
+        engine_mark            INT           NOT NULL,
+        engine_max_mark        INT           NOT NULL,
+        engine_marked_at       NVARCHAR(30)  NOT NULL,
+        teacher_level          INT           NOT NULL,
+        teacher_mark           INT           NULL,
+        reason_codes           NVARCHAR(200) NULL,
+        seconds_spent          INT           NULL,
+        reviewed_at            NVARCHAR(30)  NOT NULL
+            CONSTRAINT DF_mark_reviews_reviewed_at DEFAULT (CONVERT(VARCHAR(19), SYSUTCDATETIME(), 120))
+    );
+END;
+GO
+
+-- One review per current marking result. Filtered, because reviews of
+-- earlier (since re-marked) results all have a NULL marking_result_id.
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = N'UX_mark_reviews_marking_result' AND object_id = OBJECT_ID(N'dbo.mark_reviews')
+)
+BEGIN
+    CREATE UNIQUE INDEX UX_mark_reviews_marking_result
+        ON dbo.mark_reviews (marking_result_id) WHERE marking_result_id IS NOT NULL;
+END;
+GO
+
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = N'IX_mark_reviews_lesson_student' AND object_id = OBJECT_ID(N'dbo.mark_reviews')
+)
+BEGIN
+    CREATE INDEX IX_mark_reviews_lesson_student ON dbo.mark_reviews (lesson_id, student_id);
+END;
+GO
+
+-- Essays picked at random for a blind check, chosen once per lesson. Keyed by
+-- student (not marking result) so a pick survives the essay being re-marked.
+IF OBJECT_ID(N'dbo.review_blind_picks', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.review_blind_picks (
+        id         INT          IDENTITY(1,1) PRIMARY KEY,
+        lesson_id  INT          NOT NULL REFERENCES dbo.lessons(id),
+        student_id INT          NOT NULL REFERENCES dbo.students(id),
+        picked_at  NVARCHAR(30) NOT NULL
+            CONSTRAINT DF_review_blind_picks_picked_at DEFAULT (CONVERT(VARCHAR(19), SYSUTCDATETIME(), 120)),
+        CONSTRAINT UQ_review_blind_picks UNIQUE (lesson_id, student_id)
+    );
 END;
 GO
 

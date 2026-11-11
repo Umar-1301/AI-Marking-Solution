@@ -10,6 +10,8 @@
     "db:migrate:mark-scheme": "node --env-file=.env db/apply-mark-scheme-migration.mjs",
     "db:migrate:student-marking": "node --env-file=.env db/apply-student-marking-migration.mjs",
     "db:migrate:student-ocr-retry-local": "node --env-file=.env db/apply-student-ocr-retry-local.mjs",
+    "db:migrate:post-ocr-marking": "node --env-file=.env db/apply-post-ocr-marking-migration.mjs",
+    "db:migrate:specialist-review": "node --env-file=.env db/apply-specialist-review-migration.mjs",
     "blob:init": "node --env-file=.env blob/init-container.mjs"
   },
   "keywords": [],
@@ -20,6 +22,7 @@
     "@azure/identity": "^4.13.1",
     "@azure/service-bus": "^7.9.5",
     "@azure/storage-blob": "^12.33.0",
+    "@cantoo/pdf-lib": "2.11.1",
     "bcrypt": "^6.0.0",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",

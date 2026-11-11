@@ -1,13 +1,13 @@
 // Entry point for the worker service. Standalone from backend/ (its own
 // package.json and node_modules — see workers/package/) — and subscribes
-// to the marking queue on boot for retrieval. Sending to that queue is the
-// backend's concern, not this service's.
+// to the pre-OCR queue and its own post-OCR marking queue on boot.
 import express from 'express'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { logWorkerStart, logInfo, LOG_DIR } from './logging/workerLogger.js'
 import { startMarkingWorker } from './markingWorker.js'
+import { startPostOcrMarkingWorker } from './postOcrMarking.js'
 import { poolConnect } from './SQL/index.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -41,6 +41,7 @@ try {
         logWorkerStart(PORT)
         console.log(`Worker service listening on http://localhost:${PORT}`)
         startMarkingWorker()
+        startPostOcrMarkingWorker()
     })
 } catch (err) {
     console.error('Failed to connect to the database:', err.message)

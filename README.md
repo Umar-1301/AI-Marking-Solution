@@ -450,3 +450,30 @@ The Home page now creates a `dbo.mark_scheme_jobs` row when **Begin marking** is
 For local development, start `mssql`, `azurite`, and `servicebus-emulator`, then run `npm run db:init` and `npm run blob:init` from `backend/`. Recreate the Service Bus emulator after changing `backend/servicebus/config.json` so it loads the new queue. The backend process subscribes to the queue on startup; no additional Docker image is needed.
 
 For Azure, apply the `mark_scheme_jobs` schema to the application SQL database, create a private `mark-schemes` Blob container and `mark-scheme-processing` Service Bus queue, and allow the frontend origin in Storage CORS. Set the frontend container's `BLOB_ORIGIN` to the exact origin of `AZURE_STORAGE_ACCOUNT_URL` so its Content Security Policy permits direct uploads.
+
+### Post-OCR student marking queue
+
+With `MARKING_OCR_BATCH_SIZE > 1`, the worker verifies the OCR page mapping,
+joins pages by student, strips delimiter-like patterns, and sanitises the text.
+It saves that text in `student_ocr`, links the OCR ID to `marking_jobs`, and
+sets `marking_queued` before sending `{ jobId }` to `student-model-marking`.
+The worker's second receiver reads the stored text and calls
+`/mark-with-ocr-text`. It saves the result and sets `complete` in one SQL
+transaction. A worker recovery scan repairs an unsent handoff or expired
+marking attempt. Marking has three total SQL attempts; the third failure is
+dead-lettered. The original single-file `/mark-with-scheme-text` path remains
+unchanged when `MARKING_OCR_BATCH_SIZE=1`.
+The post-OCR SQL limit is ten active marking attempts per teacher, while the
+receiver can hold more messages so two teachers can use their own slots.
+
+Locally, apply `npm run db:migrate:post-ocr-marking` from `backend/` and reload
+the Service Bus emulator to load `backend/servicebus/config.json`. Reloading
+this emulator rebuilds its own queue databases, so drain local messages first.
+The emulator limits queue TTL to one hour; the worker's local SQL safety
+recheck republishes a still-queued job after 45 minutes. Azure uses a four-day
+queue TTL and a 24-hour safety recheck.
+For Azure, apply `backend/db/migrations/20261110-post-ocr-marking-queue.sql`
+before deploying the worker and backend, then provision the Terraform queue
+and queue-scoped worker Data Sender role. The worker retains its existing
+receiver role. Queue lock and SQL lease are five minutes; the worker heartbeats
+every 30 seconds and scans recovery every 60 seconds.

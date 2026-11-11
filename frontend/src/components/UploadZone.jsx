@@ -5,7 +5,8 @@ const IS_DEV = import.meta.env.DEV
 // ─── File validation ───────────────────────────────────────────────────────────
 
 const MAX_BYTES = 5 * 1024 * 1024  // 5 MB
-const MAX_PDF_PAGES = 30
+const MAX_STUDENT_PDF_PAGES = 30
+const MAX_MARK_SCHEME_PDF_PAGES = 50
 
 const EXT_MIME = {
   jpg:  'image/jpeg',
@@ -49,7 +50,7 @@ function detectMime(b) {
 
 // Returns { error: string|null, log: entry[] }
 // log entries: { check, status: 'pass'|'fail', detail }
-async function validateFile(file) {
+async function validateFile(file, maxPdfPages) {
   const log = []
   const mb = (file.size / (1024 * 1024)).toFixed(2)
 
@@ -88,8 +89,8 @@ async function validateFile(file) {
   // 5. PDF page count — not logged to the debug panel, backend logs it definitively
   if (detectedMime === 'application/pdf') {
     const pageCount = await getPdfPageCount(file)
-    if (pageCount !== null && pageCount > MAX_PDF_PAGES) {
-      return { error: `PDF has ${pageCount} pages — maximum allowed is ${MAX_PDF_PAGES}`, log }
+    if (pageCount !== null && pageCount > maxPdfPages) {
+      return { error: `PDF has ${pageCount} pages — maximum allowed is ${maxPdfPages}`, log }
     }
   }
 
@@ -139,13 +140,13 @@ function DebugPanel({ entries }) {
 
 // ─── DropZone ─────────────────────────────────────────────────────────────────
 
-function DropZone({ label, hint, file, onFile, onClear, disabled, onLog }) {
+function DropZone({ label, hint, file, onFile, onClear, disabled, onLog, maxPdfPages }) {
   const [dragging, setDragging] = useState(false)
   const [fileError, setFileError] = useState(null)
   const inputRef = useRef(null)
 
   const processFile = async (f) => {
-    const { error, log } = await validateFile(f)
+    const { error, log } = await validateFile(f, maxPdfPages)
     onLog?.(log)
     if (error) {
       setFileError(error)
@@ -340,6 +341,7 @@ function UploadZone({ onSubmit, disabled, onFilesChange, hasResult, onReset, bac
       <div className="upload-zones">
         <DropZone
           label="Student Work"
+          maxPdfPages={MAX_STUDENT_PDF_PAGES}
           hint="Image or PDF of the student's written answer"
           file={studentWork}
           onFile={setStudentWork}
@@ -349,6 +351,7 @@ function UploadZone({ onSubmit, disabled, onFilesChange, hasResult, onReset, bac
         />
         <DropZone
           label="Mark Scheme"
+          maxPdfPages={MAX_MARK_SCHEME_PDF_PAGES}
           hint="Image or PDF of the official mark scheme"
           file={markScheme}
           onFile={setMarkScheme}

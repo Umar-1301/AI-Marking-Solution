@@ -1,10 +1,12 @@
 import { useState, useEffect } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams, useNavigate, Link } from 'react-router-dom'
 import { getLesson, getLessonScheme, getStudents, getMarkingResults } from '../services/api'
 import ResultCard from '../components/ResultCard'
 import AnnotatedEssay from '../components/AnnotatedEssay'
 import AggregationEvidenceEssay from '../components/AggregationEvidenceEssay'
+import WrongQuestionWarning from '../components/WrongQuestionWarning'
 import { feedbackResult } from '../utils/feedbackResult'
+import { couldBeText } from '../utils/reviewText'
 
 function StudentFeedback() {
   const { lessonId } = useParams()
@@ -13,6 +15,10 @@ function StudentFeedback() {
   const [lesson,   setLesson]   = useState(null)
   const [students, setStudents] = useState([])
   const [results,        setResults]        = useState([])
+  const [blindPendingIds, setBlindPendingIds] = useState([])
+  const [reviewAvailable, setReviewAvailable] = useState(false)
+  const [checks, setChecks] = useState(null)
+  const [checked, setChecked] = useState({})
   const [resultsLoading, setResultsLoading] = useState(true)
   const [resultsError,   setResultsError]   = useState(null)
   const [notFound,       setNotFound]       = useState(false)
@@ -44,7 +50,13 @@ function StudentFeedback() {
     // A fetch failure is surfaced explicitly rather than shown as "no
     // results" — those are different states and shouldn't look the same.
     getMarkingResults(lessonId)
-      .then(setResults)
+      .then(data => {
+        setResults(data.results)
+        setBlindPendingIds(data.blindPendingStudentIds)
+        setReviewAvailable(data.reviewAvailable)
+        setChecks(data.checks)
+        setChecked(data.checked)
+      })
       .catch(err => setResultsError(err.message))
       .finally(() => setResultsLoading(false))
   }, [lessonId, navigate])
@@ -56,6 +68,16 @@ function StudentFeedback() {
 
   const nameFor = (studentId) =>
     students.find(s => s.id === studentId)?.student_name ?? `Student #${studentId}`
+
+  // Essays the teacher should look at (teacher review on): the warning shows
+  // on any lesson; the count and links only where review is available.
+  const wrongQuestionNote = (studentId) => checks?.wrongQuestion?.[studentId]
+  const needsCheck = (studentId) => reviewAvailable && Boolean(checks?.byStudent?.[studentId])
+  const checkCount = reviewAvailable ? checks?.count ?? 0 : 0
+
+  const needsCheckTag = (studentId) => needsCheck(studentId)
+    ? <Link className="needs-check-tag" to={`/review/${lessonId}/${studentId}`}>Needs your check</Link>
+    : null
 
   const toggleEssayExpanded = (studentId) =>
     setEssayExpanded(prev => ({ ...prev, [studentId]: !prev[studentId] }))
@@ -73,6 +95,10 @@ function StudentFeedback() {
         <div className="marking-header-centre">
           <h2 className="marking-class-name">{lesson?.class_name ?? '…'} — Feedback</h2>
         </div>
+
+        {reviewAvailable && (
+          <Link className="review-entry-btn" to={`/review/${lessonId}`}>Review marks</Link>
+        )}
       </div>
 
       <div className="student-feedback-list">
@@ -80,16 +106,38 @@ function StudentFeedback() {
           <p className="ms-ocr-error">{resultsError}</p>
         ) : resultsLoading ? (
           <p className="ms-ocr-loading">Loading results…</p>
-        ) : results.length === 0 ? (
+        ) : results.length === 0 && blindPendingIds.length === 0 ? (
           <p className="student-marking-empty">No marked work yet.</p>
         ) : (
-          results.map(r => {
+          <>
+          {checkCount > 0 && (
+            <div className="needs-check-banner" role="status">
+              <p>
+                <strong>{checkCount} {checkCount === 1 ? 'essay needs' : 'essays need'} your check</strong>
+                <span>Borderline marks, blind checks and essays that may answer a different question.</span>
+              </p>
+              <Link className="review-entry-btn" to={`/review/${lessonId}`}>Review marks</Link>
+            </div>
+          )}
+          {/* Blind checks: their feedback is held back until the teacher has
+              chosen a level, so the AI's mark can't sway them. */}
+          {blindPendingIds.map(studentId => (
+            <div key={`blind-${studentId}`} className="result-card review-blind-feedback">
+              <span className="result-student-name">{nameFor(studentId)}</span>
+              {wrongQuestionNote(studentId) !== undefined && <WrongQuestionWarning reason={wrongQuestionNote(studentId)} />}
+              <p className="feedback-notice">
+                <Link to={`/review/${lessonId}/${studentId}`}>Review this essay to see its feedback</Link>
+              </p>
+            </div>
+          ))}
+          {results.map(r => {
             const isEssayExpanded = essayExpanded[r.studentId]
             const { result, evidenceResult, studentText, finalUnavailable } = feedbackResult(r)
             const evidenceCount = evidenceResult?.evidence?.length ?? 0
 
             return (
               <div key={r.studentId} className="student-feedback-row">
+                {wrongQuestionNote(r.studentId) !== undefined && <WrongQuestionWarning reason={wrongQuestionNote(r.studentId)} />}
                 {finalUnavailable && (
                   <p role="status" className="feedback-notice">
                     Final marking is unavailable for this result. Showing the earlier mark and feedback.
@@ -99,6 +147,11 @@ function StudentFeedback() {
                   studentName={nameFor(r.studentId)}
                   result={result}
                   scheme={schemeData?.scheme}
+                  badge={needsCheckTag(r.studentId)}
+                  checked={checked[r.studentId] ?? null}
+                  couldBe={reviewAvailable
+                    ? couldBeText(result.engine?.level, result.engine?.borderline ? result.engine?.borderlineLevels : null)
+                    : null}
                 />
                 {studentText && (
                   <>
@@ -130,7 +183,8 @@ function StudentFeedback() {
                 )}
               </div>
             )
-          })
+          })}
+          </>
         )}
       </div>
     </div>

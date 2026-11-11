@@ -58,7 +58,7 @@ def inputs():
     }}}
     aggregation = {"status": "complete", "result": {
         "evidence": [{
-            "quote": ' The verb "quiet" suggests ~~that the~~ a sense of fear. ',
+            "quote": ' The word "silent" hints ~~at the~~ a feeling of dread. ',
             "descriptor_ids": ["ao4-2a", "ao4-1a", "ao4-1b"],
         }],
     }}
@@ -475,7 +475,10 @@ class FinalMarkingServiceTests(unittest.TestCase):
             self.assertNotIn("Prior", wrapped)
             return resolve_final_marking_result(output(), context)
 
-        with patch.object(self.main, "extract_student_ocr_with_raw", return_value=({"handwritten_work": "Student work"}, {"pages": []})), \
+        # This single-AO fixture would otherwise go to the specialist engine;
+        # this test covers the aggregation + final-marking route.
+        with patch.object(self.main, "general_engine_ao", return_value=None), \
+             patch.object(self.main, "extract_student_ocr_with_raw", return_value=({"handwritten_work": "Student work"}, {"pages": []})), \
              patch.object(self.main, "save_raw_student_ocr_response"), \
              patch.object(self.main, "get_similar", return_value=[]), \
              patch.object(self.main, "generate_llm_response", side_effect=holistic), \
@@ -497,7 +500,9 @@ class FinalMarkingServiceTests(unittest.TestCase):
         diagnostic.pop("delimiter_token")
         diagnostic = reconcile_final_score(diagnostic)
 
-        with patch.object(self.main, "extract_student_ocr_with_raw", return_value=({"handwritten_work": "Student work"}, {"pages": []})), \
+        # As above: keep this single-AO fixture on the final-marking route.
+        with patch.object(self.main, "general_engine_ao", return_value=None), \
+             patch.object(self.main, "extract_student_ocr_with_raw", return_value=({"handwritten_work": "Student work"}, {"pages": []})), \
              patch.object(self.main, "save_raw_student_ocr_response"), \
              patch.object(self.main, "get_similar", return_value=[]), \
              patch.object(self.main, "generate_llm_response", return_value={

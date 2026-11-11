@@ -7,7 +7,10 @@ export async function getMarkFromAIWithSchemeText(
     studentWorkFile,
     schemeText,
     threadExtraction = '',
-    { signal, deadlineAt, jobId, attemptId } = {}
+    // questionText: the wording the teacher confirmed for this lesson
+    // (teacher_ocr.confirmed_question_text), or '' for lessons created before
+    // confirmation existed -- the AI service then falls back to the scheme.
+    { questionText = '', signal, deadlineAt, jobId, attemptId } = {}
 ) {
     const form = new FormData()
     form.append('student_work', studentWorkFile.buffer, {
@@ -16,6 +19,7 @@ export async function getMarkFromAIWithSchemeText(
     })
     form.append('scheme_text', schemeText)
     form.append('thread_extraction', threadExtraction)
+    form.append('question_text', questionText ?? '')
 
     let response
     try {
@@ -99,12 +103,15 @@ export async function getStudentOcrPdf(chunk, options = {}) {
     return postBatchForm('/student-ocr-pdf-batch', form, options)
 }
 
+// The batch path's marking call: same contract as getMarkFromAIWithSchemeText,
+// including the confirmed question, but with the OCR text already extracted.
 export async function getMarkFromOcrText(
-    studentOcrText, schemeText, threadExtraction, options = {}
+    studentOcrText, schemeText, threadExtraction, { questionText = '', ...options } = {}
 ) {
     const form = new FormData()
     form.append('student_ocr_text', studentOcrText)
     form.append('scheme_text', schemeText)
     form.append('thread_extraction', threadExtraction)
+    form.append('question_text', questionText ?? '')
     return postBatchForm('/mark-with-ocr-text', form, options)
 }

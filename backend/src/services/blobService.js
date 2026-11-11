@@ -118,6 +118,8 @@ export async function findStudentUpload(teacherId, lessonId, studentId) {
         blobName: latestBlob.name,
         fileName: latestBlob.name.slice(prefix.length),
         mimeType: latestBlob.properties.contentType || 'application/octet-stream',
+        // Size lets callers refuse an oversized upload without downloading it.
+        size: latestBlob.properties.contentLength,
     }
 }
 // Taking the prefix defined at the top, we loop through the entirety of that blob, and 

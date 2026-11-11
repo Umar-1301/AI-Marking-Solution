@@ -1,0 +1,10 @@
+{
+  "9e3703bc1e37b448": {
+    "description": "AO4, Q4 'fear and helplessness' (5 levels, 15 marks)",
+    "cuts": [2.2361, 2.4583, 2.8194],
+    "near_boundary_margin": 0.1,
+    "fitted_on": "18 teacher-marked essays, general engine with no examples, two runs of 6 per thread averaged (2026-11-06), on the quote check that accepts crossed-out words and broken quote marks -- that check raised scores slightly, so the earlier lines [2.1944, 2.3611, 2.7222] (2026-10-27/29) no longer fit",
+    "essays_per_level": {"1": 9, "2": 2, "3": 5, "4": 2, "5": 0},
+    "notes": "Leave-one-out with 6 runs per thread (as the app marks): 13/18 and 15/18 right level on the two runs, 14/18 and 16/18 within 2 marks. Level 2 and Level 3 essays overlap in score, so no lines separate them fully; each line rests on 1-2 essays and there are no Level 5 essays, so no L4/L5 line. A run's score moved 0.10 on average (largest 0.33) between runs, hence the 0.1 near-boundary margin. Data: private-diagnostics/remark-18-2026-11-06."
+  }
+}

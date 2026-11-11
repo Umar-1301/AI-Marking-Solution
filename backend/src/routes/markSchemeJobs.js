@@ -4,6 +4,7 @@ import {
     generateMarkSchemeUploadUrl, getMarkSchemeProperties, markSchemeBlobName,
 } from '../services/markSchemeBlobService.js'
 import { sendMarkSchemeRequest } from '../services/queueService.js'
+import { FileRejectedError, checkDeclaredFile } from '../services/fileChecks.js'
 import { testFlowId, traceMarkScheme } from '../logging/markSchemeTrace.js'
 
 const router = express.Router()
@@ -17,6 +18,14 @@ router.post('/', async (req, res, next) => {
     }
     if (typeof fileName !== 'string' || !fileName || typeof mimeType !== 'string' || !mimeType) {
         return res.status(400).json({ error: 'File name and MIME type are required' })
+    }
+    // The upload route's filename and type rules, applied before an upload
+    // URL is issued. The consumer checks the bytes after download.
+    try {
+        checkDeclaredFile({ fileName, mimeType })
+    } catch (err) {
+        if (err instanceof FileRejectedError) return res.status(400).json({ error: err.message })
+        throw err
     }
     try {
         const cls = await lessonDb.findClass(classId, req.user.id)
@@ -50,6 +59,16 @@ router.post('/:jobId/queue', async (req, res, next) => {
         const properties = await getMarkSchemeProperties(job.blob_name)
         if (!properties) {
             return res.status(400).json({ error: 'Mark scheme upload has not completed' })
+        }
+        // Size from the stored Blob, so an oversized upload is refused here
+        // rather than downloaded by the consumer.
+        try {
+            checkDeclaredFile({
+                fileName: job.file_name, mimeType: job.mime_type, size: properties.contentLength,
+            })
+        } catch (err) {
+            if (err instanceof FileRejectedError) return res.status(400).json({ error: err.message })
+            throw err
         }
 
         const queued = await markSchemeJobDb.markQueued(jobId, req.user.id, properties.etag)

@@ -149,12 +149,12 @@ export async function reuseMarkScheme(sourceLessonId, classId) {
     return data
 }
 
-export async function selectQuestion(lessonId, selectedQuestionIndex) {
+export async function selectQuestion(lessonId, selectedQuestionIndex, questionText) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}/select-question`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ selectedQuestionIndex }),
+        body: JSON.stringify({ selectedQuestionIndex, questionText }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || 'Failed to select question')
@@ -188,7 +188,55 @@ export async function getMarkingResults(lessonId) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}/results`, { credentials: 'include' })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || 'Failed to fetch results')
-    return data.results
+    // blindPendingStudentIds: blind-check essays left out of results until
+    // the teacher has reviewed them. reviewAvailable: teacher review is on
+    // and this lesson's question can be reviewed.
+    // checks (teacher review on): { count, byStudent: { [id]: reasons },
+    // wrongQuestion: { [id]: note } } -- essays that need the teacher's eye.
+    return {
+        results: data.results,
+        blindPendingStudentIds: data.blindPendingStudentIds ?? [],
+        reviewAvailable: Boolean(data.reviewAvailable),
+        checks: data.checks ?? null,
+        // checked: { [id]: { level, mark, markRange, maxMark, suggested } } once reviewed.
+        checked: data.checked ?? {},
+    }
+}
+
+// Teacher review (backend routes/review.js). The backend returns 404 while
+// TEACHER_REVIEW_ENABLED is off; err.status lets pages tell that apart.
+async function reviewRequest(path, options, fallbackMessage) {
+    const response = await fetch(`${API_BASE}/lessons/${path}`, { credentials: 'include', ...options })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+        const error = new Error(data.error || fallbackMessage)
+        error.status = response.status
+        throw error
+    }
+    return data
+}
+
+// Returns { progress: { reviewed, total }, items: [...] }
+export async function getReviewList(lessonId) {
+    return reviewRequest(`${lessonId}/review`, {}, 'Failed to load essays to review')
+}
+
+// Returns { count } -- essays still needing the teacher's check.
+export async function getReviewSummary(lessonId) {
+    return reviewRequest(`${lessonId}/review/summary`, {}, 'Failed to load review summary')
+}
+
+export async function getReviewEssay(lessonId, studentId) {
+    return reviewRequest(`${lessonId}/review/${studentId}`, {}, 'Failed to load essay')
+}
+
+// body: { teacherLevel, teacherMark?, reasonCodes?, secondsSpent? }
+export async function saveReview(lessonId, studentId, body) {
+    return reviewRequest(`${lessonId}/review/${studentId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    }, 'Failed to save review')
 }
 
 // Requests a short-lived, write-only SAS URL scoped to one student's blob
@@ -246,7 +294,12 @@ export async function markStudentsWork(lessonId, studentIds) {
         throw new Error(`Server error (${response.status}) — is the backend running?`)
     }
     const data = await response.json()
-    if (!response.ok) throw new Error(data.error || 'Failed to queue student work')
+    if (!response.ok) {
+        const error = new Error(data.error || 'Failed to queue student work')
+        error.status = response.status
+        error.studentId = data.studentId
+        throw error
+    }
     return data
 }
 

@@ -7,12 +7,13 @@ import {
   getResultPresence,
   getMarkingJobStatuses,
   getUploadUrl,
+  getReviewSummary,
   uploadToBlob,
   markStudentsWork,
 } from '../services/api'
 
 const CIRCUMFERENCE = 2 * Math.PI * 26
-const ACTIVE_JOB_STATUSES = new Set(['queued', 'processing', 'marking'])
+const ACTIVE_JOB_STATUSES = new Set(['queued', 'processing', 'marking_queued', 'marking'])
 const LOCAL_PRE_JOB_STATUSES = new Set(['uploading', 'uploaded', 'queueing', 'uploadError'])
 
 const jobStatusToUiStatus = status =>
@@ -103,9 +104,10 @@ function StudentMarking() {
   // Per-student statuses:
   // uploading   — the browser is PUTting the file to Blob Storage
   // uploaded    — the Blob PUT succeeded; queueing has not started
-  // queueing    — the backend is verifying and publishing the request
+  // queueing    — the backend is checking ownership/upload presence and publishing
   // queued      — the backend accepted the request into Service Bus
   // processing  — the worker received the request and is preparing the file
+  // marking_queued — cleaned OCR is stored and waiting for a model slot
   // marking     — the worker dispatched the file to the AI service
   // marked      — the worker persisted the result and completed the job
   // uploadError — the direct Blob upload failed
@@ -207,6 +209,19 @@ function StudentMarking() {
     }
   }, [lessonId, hasActiveJobs])
 
+  // Once marking has finished, how many essays need the teacher's check
+  // (teacher review only; the request fails quietly when it is off).
+  const finishedCount = Object.values(markStates).filter(state => state.status === 'marked').length
+  const [checkCount, setCheckCount] = useState(null)
+  useEffect(() => {
+    if (!lessonId || hasActiveJobs || isMarkingRun || finishedCount === 0) return
+    let cancelled = false
+    getReviewSummary(lessonId)
+      .then(data => { if (!cancelled) setCheckCount(data.count) })
+      .catch(() => { if (!cancelled) setCheckCount(null) })
+    return () => { cancelled = true }
+  }, [lessonId, hasActiveJobs, isMarkingRun, finishedCount])
+
   if (notFound) {
     navigate('/', { replace: true })
     return null
@@ -302,11 +317,20 @@ function StudentMarking() {
         ])),
       }))
     } catch (err) {
+      const rejectedStudentId = Number(err.studentId)
+      const missingUpload = err.status === 400 &&
+        studentIdsToMark.includes(rejectedStudentId)
+      const nextStates = Object.fromEntries(studentIdsToMark.map(studentId => [
+        studentId, missingUpload
+          ? { status: 'uploaded' }
+          : { status: 'failed', error: err.message },
+      ]))
+      if (missingUpload) {
+        nextStates[rejectedStudentId] = { status: 'uploadError', error: err.message }
+      }
       setMarkStates(previous => ({
         ...previous,
-        ...Object.fromEntries(studentIdsToMark.map(studentId => [
-          studentId, { status: 'failed', error: err.message },
-        ])),
+        ...nextStates,
       }))
     } finally {
       setIsMarkingRun(false)
@@ -518,6 +542,10 @@ function StudentMarking() {
                     <span className="student-marking-feedback-placeholder">
                       Processing…
                     </span>
+                  ) : status === 'marking_queued' ? (
+                    <span className="student-marking-feedback-placeholder">
+                      Queued for marking…
+                    </span>
                   ) : status === 'marking' ? (
                     <span className="student-marking-feedback-placeholder">
                       Marking…
@@ -586,6 +614,11 @@ function StudentMarking() {
         {isMarkingRun ? 'Queueing…' : 'Submit'}
       </button>
 
+      {!isMarkingRun && !hasActiveJobs && markedCount > 0 && checkCount > 0 && (
+        <p className="marking-check-count" role="status">
+          {checkCount} {checkCount === 1 ? 'essay needs' : 'essays need'} your check
+        </p>
+      )}
       {!isMarkingRun && markedCount > 0 && (
         <button
           className="marking-submit-btn"

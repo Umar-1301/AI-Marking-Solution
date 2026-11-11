@@ -9,6 +9,7 @@ from PIL import Image
 
 import requests
 
+from observability import cost_tracker
 from ocr_service import _get_mime_type
 from observability.ocr_request_capture import record_batch_ocr_request
 from observability.raw_response_capture import save_raw_student_ocr_response
@@ -122,6 +123,13 @@ def _extract_student_ocr_result(
             result_data = result.json()
             if result_data.get("status") == "complete":
                 capture("completed", page_count=result_data.get("page_count"))
+                # Priced per page in the per-essay cost log (a no-op outside
+                # a cost_tracker run). One place covers the single-file and
+                # batch OCR requests alike.
+                page_count = result_data.get("page_count")
+                cost_tracker.record_datalab(
+                    page_count if isinstance(page_count, int) and page_count > 0 else 1
+                )
                 extracted = result_data.get("extraction_schema_json")
                 structured_ocr = json.loads(extracted) if isinstance(extracted, str) else (extracted or {})
                 return structured_ocr, result_data

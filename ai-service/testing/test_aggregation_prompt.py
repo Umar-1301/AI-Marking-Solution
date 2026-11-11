@@ -58,7 +58,9 @@ class AggregationPromptTests(unittest.TestCase):
         self.assertIn("`~~` markers", SYSTEM_PROMPT)
         self.assertIn("exact substring of the delimited STUDENT RESPONSE", SYSTEM_PROMPT)
         self.assertIn("may begin or end anywhere within a sentence", SYSTEM_PROMPT)
-        self.assertIn("Never return `was met with nothing.`", SYSTEM_PROMPT)
+        # The worked example uses made-up wording (the real student fragment
+        # it replaced was removed from the prompt for privacy).
+        self.assertIn("Never return\n`felt nothing on the rope.`", SYSTEM_PROMPT)
         self.assertIn("CLASSIFICATION COMPLETENESS CHECK", SYSTEM_PROMPT)
         self.assertIn("add any missed\nmatch", SYSTEM_PROMPT)
         self.assertIn("Never invent a descriptor match", SYSTEM_PROMPT)

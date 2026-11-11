@@ -9,6 +9,7 @@ import authRoutes from './routes/auth.js'
 import classRoutes from './routes/classes.js'
 import lessonRoutes from './routes/lessons.js'
 import markSchemeJobRoutes from './routes/markSchemeJobs.js'
+import reviewRoutes from './routes/review.js'
 import { startMarkSchemeConsumer } from './services/markSchemeConsumer.js'
 import { startStudentMarkingRecovery } from './services/studentMarkingRecovery.js'
 import config from './config/index.js'
@@ -63,8 +64,13 @@ app.use((req, res, next) => {
 
 app.use('/auth', authRoutes)
 app.use('/classes', authenticate, inputSecurity, classRoutes)
+// The mark scheme job routes must be mounted before the general /lessons
+// router, whose GET /:id would otherwise treat "mark-scheme-jobs" as a lesson
+// id. The review router only claims /:lessonId/review paths (and 404s them
+// while TEACHER_REVIEW_ENABLED is off); every other path falls through to
+// lessonRoutes.
 app.use('/lessons/mark-scheme-jobs', authenticate, markSchemeJobRoutes)
-app.use('/lessons', authenticate, lessonRoutes)
+app.use('/lessons', authenticate, reviewRoutes, lessonRoutes)
 
 app.use(errorHandler)
 

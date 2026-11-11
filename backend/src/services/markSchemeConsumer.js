@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import serviceBusClient, { MARK_SCHEME_QUEUE, sendMarkSchemeRequest } from './queueService.js'
+import { EXTENSION_FOR_TYPE, FileRejectedError, checkAndCleanFile } from './fileChecks.js'
 import { markSchemeJobDb } from '../db/index.js'
 import { downloadMarkScheme } from './markSchemeBlobService.js'
 import { getOcrFromAI } from './aiService.js'
@@ -28,11 +30,23 @@ export async function processMarkSchemeJob(jobId, attemptId, job, signal) {
     traceMarkScheme('blob_download_complete', { job_id: jobId, attempt_id: attemptId,
         bytes: buffer.length })
     throwIfAborted(signal)
+    // The upload route's file checks and metadata stripping, applied to the
+    // downloaded bytes before OCR admission: the browser uploaded this file
+    // straight to Blob, so nothing has checked its contents yet. PNG and
+    // HEIC come back as JPEG, and the name follows, because the AI service
+    // reads the file type from the name.
+    const cleaned = await checkAndCleanFile({
+        fileName: job.file_name, mimeType: job.mime_type, buffer,
+    })
+    traceMarkScheme('file_checked', { job_id: jobId, attempt_id: attemptId,
+        bytes: cleaned.buffer.length })
     const file = {
-        buffer,
-        originalname: job.file_name,
-        mimetype: job.mime_type,
-        size: buffer.length,
+        buffer: cleaned.buffer,
+        originalname: cleaned.mimeType === job.mime_type
+            ? job.file_name
+            : `${path.parse(job.file_name).name}.${EXTENSION_FOR_TYPE[cleaned.mimeType]}`,
+        mimetype: cleaned.mimeType,
+        size: cleaned.buffer.length,
     }
     while (true) {
         throwIfAborted(signal)
@@ -165,9 +179,15 @@ async function handleMessage(receiver, message) {
         traceMarkScheme('attempt_failed', { job_id: jobId, attempt_id: attemptId,
             error_type: err?.name ?? 'Error', error: String(err?.message ?? err).slice(0, 200) })
         console.error(`Mark scheme job ${jobId} attempt ${attemptId} failed:`, err)
+        // A rejected file fails the job at once with the reason the teacher
+        // needs: retrying the same bytes cannot succeed. Everything else keeps
+        // the attempt budget and the generic message.
+        const rejected = err instanceof FileRejectedError
         try {
             const status = await markSchemeJobDb.finishAttemptWithError(
-                jobId, attemptId, 'Mark scheme processing failed or timed out'
+                jobId, attemptId,
+                rejected ? err.message : 'Mark scheme processing failed or timed out',
+                { final: rejected }
             )
             traceMarkScheme('attempt_settled', { job_id: jobId, attempt_id: attemptId,
                 next_status: status })
