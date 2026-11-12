@@ -34,14 +34,11 @@ import {
     MARKING_OCR_BATCH_CONCURRENCY,
     MARKING_BATCH_TIMEOUT_MS,
     MARKING_MODEL_CONCURRENCY,
+    OCR_RETRY_ENABLED,
 } from './config/markingProcessing.js'
 
 const QUEUE_NAME = 'student-marking'
 const OCR_RETRY_QUEUE_NAME = 'student-ocr-retry'
-const OCR_RETRY_LOCAL = MARKING_OCR_BATCH_SIZE > 1 &&
-    Boolean(process.env.AZURE_SERVICEBUS_CONNECTION_STRING) &&
-    Boolean(process.env.SQL_USER && process.env.SQL_PASSWORD) &&
-    ['localhost', '127.0.0.1'].includes(process.env.SQL_SERVER)
 const WORKER_ID = randomUUID()
 
 function throwIfAborted(signal) {
@@ -213,7 +210,7 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
             emptyByJob.add(jobId)
         }
     }
-    if (!OCR_RETRY_LOCAL && emptyByJob.size) {
+    if (!OCR_RETRY_ENABLED && emptyByJob.size) {
         throw new Error('Batch OCR returned empty student text')
     }
     logInfo(`Batch OCR complete: ${chunks.length} requests, ${textByJob.size} student texts, ${emptyByJob.size} empty files in ${Date.now() - ocrStarted} ms`)
@@ -499,7 +496,7 @@ export function startMarkingWorker() {
 
     logInfo(`Subscribed to "${QUEUE_NAME}" — batch size ${MARKING_OCR_BATCH_SIZE}, OCR batch concurrency ${MARKING_OCR_BATCH_CONCURRENCY}, per-teacher model slots ${MARKING_MODEL_CONCURRENCY}.`)
 
-    if (OCR_RETRY_LOCAL) {
+    if (OCR_RETRY_ENABLED) {
         const retryReceiver = serviceBusClient.createReceiver(OCR_RETRY_QUEUE_NAME, {
             maxAutoLockRenewalDurationInMs: MARKING_BATCH_TIMEOUT_MS + 5 * 60 * 1000,
         })
@@ -510,7 +507,7 @@ export function startMarkingWorker() {
             },
         }, { autoCompleteMessages: false,
             maxConcurrentCalls: MARKING_OCR_BATCH_CONCURRENCY })
-        logInfo(`Subscribed to local OCR retry queue "${OCR_RETRY_QUEUE_NAME}".`)
+        logInfo(`Subscribed to OCR retry queue "${OCR_RETRY_QUEUE_NAME}".`)
     }
 
     return receiver

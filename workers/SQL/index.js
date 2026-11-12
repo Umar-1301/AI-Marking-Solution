@@ -11,6 +11,7 @@ import {
     MODEL_MARKING_LEASE_SECONDS,
     MODEL_MARKING_PUBLISHED_RECHECK_SECONDS,
     MODEL_MARKING_RECOVERY_RESEND_SECONDS,
+    OCR_RETRY_ENABLED,
 } from '../config/markingProcessing.js'
 
 function requireEnvironmentVariable(name) {
@@ -25,10 +26,7 @@ const sqlServer = requireEnvironmentVariable('SQL_SERVER')
 const sqlDatabase = requireEnvironmentVariable('SQL_DATABASE')
 const sqlUser = process.env.SQL_USER?.trim() || null
 const sqlPassword = process.env.SQL_PASSWORD || null
-const localOcrRetry = Boolean(
-    process.env.AZURE_SERVICEBUS_CONNECTION_STRING && sqlUser && sqlPassword &&
-    ['localhost', '127.0.0.1'].includes(sqlServer)
-)
+const ocrRetryEnabled = OCR_RETRY_ENABLED
 
 // SQL username and password are a pair. Supplying only one would otherwise
 // silently select the production managed-identity path and make the resulting
@@ -180,15 +178,15 @@ export const markingJobDb = {
                 WHERE job_id = @jobId AND teacher_id = @teacherId
                   AND lesson_id = @lessonId AND student_id = @studentId
                   AND status = N'queued' AND attempt_count < @maxAttempts
-                  ${localOcrRetry ? 'AND ocr_retry_pending = @retryLeader' : ''}
-                  ${localOcrRetry
+                  ${ocrRetryEnabled ? 'AND ocr_retry_pending = @retryLeader' : ''}
+                  ${ocrRetryEnabled
         ? 'AND (recovery_due_at IS NULL OR recovery_due_at <= SYSUTCDATETIME())' : ''}
             `, [uuidParam('jobId', leader.jobId),
                 intParam('teacherId', leader.teacherId),
                 intParam('lessonId', leader.lessonId),
                 intParam('studentId', leader.studentId),
                 intParam('maxAttempts', MARKING_MAX_ATTEMPTS),
-                ...(localOcrRetry
+                ...(ocrRetryEnabled
                     ? [intParam('retryLeader', leader.retry ? 1 : 0)] : [])])).recordset[0]
             if (!leaderRow) return null
 
@@ -196,7 +194,7 @@ export const markingJobDb = {
                 SELECT COUNT(*) AS total FROM dbo.marking_jobs
                 WHERE teacher_id = @teacherId AND lesson_id = @lessonId
                   AND status = N'queued' AND attempt_count < @maxAttempts
-                  ${localOcrRetry
+                  ${ocrRetryEnabled
         ? 'AND (recovery_due_at IS NULL OR recovery_due_at <= SYSUTCDATETIME())' : ''}
             `, [intParam('teacherId', leader.teacherId),
                 intParam('lessonId', leader.lessonId),
@@ -212,9 +210,9 @@ export const markingJobDb = {
                 WHERE teacher_id = @teacherId AND lesson_id = @lessonId
                   AND job_id <> @jobId AND status = N'queued'
                   AND attempt_count < @maxAttempts
-                  ${localOcrRetry
+                  ${ocrRetryEnabled
         ? 'AND (recovery_due_at IS NULL OR recovery_due_at <= SYSUTCDATETIME())' : ''}
-                ORDER BY ${localOcrRetry ? 'ocr_retry_pending DESC,' : ''}
+                ORDER BY ${ocrRetryEnabled ? 'ocr_retry_pending DESC,' : ''}
                          queued_at, job_id
             `, [intParam('companionCount', targetSize - 1),
                 intParam('teacherId', leader.teacherId),
@@ -231,7 +229,7 @@ export const markingJobDb = {
                 UPDATE dbo.marking_jobs
                 SET status = N'processing', owner_id = @ownerId,
                     attempt_id = @attemptId, attempt_count = attempt_count + 1,
-                    ${localOcrRetry
+                    ${ocrRetryEnabled
         ? 'try_id = NEWID(), ocr_try_count = ocr_try_count + 1,' : ''}
                     processing_at = SYSUTCDATETIME(), marking_at = NULL,
                     heartbeat_at = SYSUTCDATETIME(),
@@ -241,7 +239,7 @@ export const markingJobDb = {
                     error_message = NULL, updated_at = SYSUTCDATETIME()
                 OUTPUT INSERTED.job_id, INSERTED.attempt_count,
                        INSERTED.attempt_deadline_at
-                       ${localOcrRetry ? ', INSERTED.try_id, INSERTED.ocr_try_count' : ''}
+                       ${ocrRetryEnabled ? ', INSERTED.try_id, INSERTED.ocr_try_count' : ''}
                 WHERE job_id IN (${placeholders}) AND status = N'queued'
             `, [...ids, textParam('ownerId', 128, ownerId),
                 uuidParam('attemptId', attemptId),
@@ -249,7 +247,7 @@ export const markingJobDb = {
                 intParam('deadlineSeconds', Math.ceil(MARKING_BATCH_TIMEOUT_MS / 1000))])).recordset
             if (claimed.length !== rows.length) throw new Error('Could not claim marking batch')
 
-            if (localOcrRetry) {
+            if (ocrRetryEnabled) {
                 await exec(transaction, `
                     INSERT INTO dbo.marking_ocr_tries (try_id, job_id, attempt_id, try_number)
                     SELECT try_id, job_id, attempt_id, ocr_try_count
@@ -321,7 +319,7 @@ export const markingJobDb = {
     getProcessingState: async jobId =>
         (await exec(pool, `
             SELECT status, attempt_count
-                   ${localOcrRetry ? ', ocr_retry_pending' : ''}
+                   ${ocrRetryEnabled ? ', ocr_retry_pending' : ''}
             FROM dbo.marking_jobs WHERE job_id = @jobId
         `, [uuidParam('jobId', jobId)])).recordset[0],
 
@@ -350,7 +348,7 @@ export const markingJobDb = {
         const result = await exec(executor, `
             UPDATE dbo.marking_jobs
             SET status = N'marking',
-                ${localOcrRetry ? 'ocr_retry_pending = 0,' : ''}
+                ${ocrRetryEnabled ? 'ocr_retry_pending = 0,' : ''}
                 marking_at = SYSUTCDATETIME(),
                 updated_at = SYSUTCDATETIME()
             WHERE job_id = @jobId
@@ -372,7 +370,7 @@ export const markingJobDb = {
         if (result.rowsAffected[0] !== 1) {
             throw new Error('Student marking attempt lost ownership before AI call')
         }
-        if (localOcrRetry) {
+        if (ocrRetryEnabled) {
             await exec(executor, `
                 UPDATE dbo.marking_ocr_tries
                 SET outcome = N'succeeded', finished_at = SYSUTCDATETIME()
@@ -417,15 +415,15 @@ export const markingJobDb = {
                 SET status = N'failed', owner_id = NULL, attempt_id = NULL,
                     lease_expires_at = NULL, recovery_due_at = NULL,
                     recovery_enqueued_at = NULL,
-                    ${localOcrRetry ? 'ocr_retry_pending = 0,' : ''}
+                    ${ocrRetryEnabled ? 'ocr_retry_pending = 0,' : ''}
                     error_message = @reason, updated_at = SYSUTCDATETIME()
-                OUTPUT INSERTED.job_id ${localOcrRetry ? ', INSERTED.try_id' : ''}
+                OUTPUT INSERTED.job_id ${ocrRetryEnabled ? ', INSERTED.try_id' : ''}
                 WHERE job_id = @jobId AND attempt_id = @attemptId
                   AND status = N'processing'
             `, [uuidParam('jobId', jobId), uuidParam('attemptId', attemptId),
                 textParam('reason', 500, reason.slice(0, 500))])).recordset[0]
             if (!row) throw new Error('Student file validation lost job ownership')
-            if (localOcrRetry && row.try_id) {
+            if (ocrRetryEnabled && row.try_id) {
                 await exec(transaction, `
                     UPDATE dbo.marking_ocr_tries
                     SET outcome = N'invalid_file', finished_at = SYSUTCDATETIME()
@@ -446,13 +444,13 @@ export const markingJobDb = {
                 error_message = N'Student marking failed or timed out',
                 updated_at = SYSUTCDATETIME()
             OUTPUT INSERTED.status, DELETED.status AS previous_status
-                   ${localOcrRetry ? ', INSERTED.try_id' : ''}
+                   ${ocrRetryEnabled ? ', INSERTED.try_id' : ''}
             WHERE job_id = @jobId AND attempt_id = @attemptId
               AND status IN (N'processing', N'marking')
             `, [uuidParam('jobId', jobId), uuidParam('attemptId', attemptId),
             intParam('maxAttempts', MARKING_MAX_ATTEMPTS),
             intParam('resendSeconds', MARKING_RECOVERY_RESEND_SECONDS)])).recordset[0]
-            if (localOcrRetry && row?.previous_status === 'processing' && row.try_id) {
+            if (ocrRetryEnabled && row?.previous_status === 'processing' && row.try_id) {
                 await exec(transaction, `
                     UPDATE dbo.marking_ocr_tries
                     SET outcome = N'error', finished_at = SYSUTCDATETIME()
@@ -511,7 +509,7 @@ export const modelMarkingJobDb = {
                 intParam('resendSeconds', MODEL_MARKING_RECOVERY_RESEND_SECONDS)])
             if (handedOff.rowsAffected[0] !== 1) throw new Error('OCR handoff lost job ownership')
 
-            if (localOcrRetry) {
+            if (ocrRetryEnabled) {
                 await exec(transaction, `
                     UPDATE dbo.marking_ocr_tries
                     SET outcome = N'succeeded', finished_at = SYSUTCDATETIME()

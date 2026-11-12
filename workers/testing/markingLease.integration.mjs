@@ -4,10 +4,13 @@ import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import sql from 'mssql'
-import {
+// Exercise the same explicit OCR retry switch used by the Azure deployment.
+process.env.STUDENT_OCR_RETRY_ENABLED = 'true'
+process.env.MARKING_OCR_BATCH_SIZE = '6'
+const {
     MARKING_MAX_CONCURRENT,
     MARKING_OCR_BATCH_CONCURRENCY,
-} from '../config/markingProcessing.js'
+} = await import('../config/markingProcessing.js')
 
 if (!process.env.SQL_USER || !process.env.SQL_PASSWORD ||
     !['localhost', '127.0.0.1'].includes(process.env.SQL_SERVER)) {

@@ -466,6 +466,14 @@ unchanged when `MARKING_OCR_BATCH_SIZE=1`.
 The post-OCR SQL limit is ten active marking attempts per teacher, while the
 receiver can hold more messages so two teachers can use their own slots.
 
+Set `STUDENT_OCR_RETRY_ENABLED=true` on both backend and worker after applying
+the OCR retry schema (`try_id`, `ocr_retry_pending`, `ocr_try_count`, and
+`marking_ocr_tries`). This activates the separate `student-ocr-retry` queue
+for empty OCR results in both local and Azure environments. The setting is
+independent of SQL and Service Bus credentials; Azure continues to use each
+service's managed identity. A page-mapping error that returns no verified
+per-page results still fails the entire OCR batch.
+
 Locally, apply `npm run db:migrate:post-ocr-marking` from `backend/` and reload
 the Service Bus emulator to load `backend/servicebus/config.json`. Reloading
 this emulator rebuilds its own queue databases, so drain local messages first.

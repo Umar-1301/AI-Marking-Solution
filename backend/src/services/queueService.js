@@ -1,7 +1,7 @@
 import { ServiceBusClient } from '@azure/service-bus'
 import { DefaultAzureCredential } from '@azure/identity'
 import config from '../config/index.js'
-import { STUDENT_OCR_RETRY_LOCAL } from '../config/studentMarkingProcessing.js'
+import { STUDENT_OCR_RETRY_ENABLED } from '../config/studentMarkingProcessing.js'
 
 // The only place a ServiceBusClient gets constructed — same reasoning as
 // db/index.js having the one dbConfig branch: one call site, one place to
@@ -34,7 +34,7 @@ const serviceBusClient = config.AZURE_SERVICEBUS_CONNECTION_STRING
 
 const STUDENT_MARKING_QUEUE = 'student-marking'
 const studentMarkingSender = serviceBusClient.createSender(STUDENT_MARKING_QUEUE)
-const studentOcrRetrySender = STUDENT_OCR_RETRY_LOCAL
+const studentOcrRetrySender = STUDENT_OCR_RETRY_ENABLED
     ? serviceBusClient.createSender('student-ocr-retry') : null
 export const MARK_SCHEME_QUEUE = 'mark-scheme-processing'
 const markSchemeSender = serviceBusClient.createSender(MARK_SCHEME_QUEUE)
@@ -52,7 +52,7 @@ export async function sendStudentMarkingRequest(request) {
 }
 
 export async function sendStudentOcrRetryRequest(request) {
-    if (!studentOcrRetrySender) throw new Error('Local student OCR retry queue is disabled')
+    if (!studentOcrRetrySender) throw new Error('Student OCR retry queue is disabled')
     await studentOcrRetrySender.sendMessages({
         body: request,
         contentType: 'application/json',

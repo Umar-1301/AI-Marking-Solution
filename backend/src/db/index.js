@@ -10,7 +10,7 @@ import {
 import {
     STUDENT_MARKING_MAX_ATTEMPTS,
     STUDENT_MARKING_RECOVERY_RESEND_SECONDS,
-    STUDENT_OCR_RETRY_LOCAL,
+    STUDENT_OCR_RETRY_ENABLED,
 } from '../config/studentMarkingProcessing.js'
 
 // Azure SQL connection pool. Authentication uses Entra ID through
@@ -563,7 +563,7 @@ export const markingJobDb = {
 
     recoverExpiredAttempts: async () =>
         exec(pool, `
-            ${STUDENT_OCR_RETRY_LOCAL ? `
+            ${STUDENT_OCR_RETRY_ENABLED ? `
             UPDATE tries
             SET outcome = N'interrupted', finished_at = SYSUTCDATETIME()
             FROM dbo.marking_ocr_tries AS tries
@@ -604,7 +604,7 @@ export const markingJobDb = {
             OUTPUT CONVERT(NVARCHAR(36), INSERTED.job_id) AS job_id,
                    INSERTED.teacher_id, INSERTED.lesson_id, INSERTED.student_id,
                    INSERTED.attempt_count
-                   ${STUDENT_OCR_RETRY_LOCAL ? ', INSERTED.ocr_retry_pending' : ''}
+                   ${STUDENT_OCR_RETRY_ENABLED ? ', INSERTED.ocr_retry_pending' : ''}
             WHERE status = N'queued' AND recovery_due_at <= SYSUTCDATETIME()
               AND attempt_count < @maxAttempts
               AND (recovery_enqueued_at IS NULL OR recovery_enqueued_at <=

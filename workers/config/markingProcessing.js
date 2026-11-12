@@ -18,6 +18,10 @@ function positiveInteger(name, fallback) {
 
 // Local experiment: leave MARKING_OCR_BATCH_SIZE unset for the existing flow.
 export const MARKING_OCR_BATCH_SIZE = positiveInteger('MARKING_OCR_BATCH_SIZE', 1)
+// The same deployment flag is set on the backend, which publishes OCR retries.
+// Keep the single-file legacy path independent of the optional retry queue.
+export const STUDENT_OCR_RETRY_ENABLED = process.env.STUDENT_OCR_RETRY_ENABLED === 'true'
+export const OCR_RETRY_ENABLED = STUDENT_OCR_RETRY_ENABLED && MARKING_OCR_BATCH_SIZE > 1
 export const MARKING_OCR_BATCH_CONCURRENCY = positiveInteger('MARKING_OCR_BATCH_CONCURRENCY', 5)
 export const MARKING_BATCH_FILL_TIMEOUT_MS = positiveInteger('MARKING_BATCH_FILL_TIMEOUT_MS', 30000)
 // A teacher may have at most this many active post-OCR model attempts.
