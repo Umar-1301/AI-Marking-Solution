@@ -14,6 +14,7 @@ const {
     FileRejectedError,
     checkAndCleanFile,
     checkDeclaredFile,
+    checkStudentUploadPages,
 } = await import('../src/services/fileChecks.js')
 
 // Mark schemes uploaded directly to Blob storage are checked before OCR.
@@ -93,6 +94,19 @@ test('PDF page count limits and metadata stripping', async () => {
     assert.equal((await PDFDocument.load(atLimit.buffer)).getPageCount(), 50)
     await rejects(checkAndCleanFile({ fileName: 'scheme.pdf', mimeType: 'application/pdf', buffer: await pdf(51) }),
         /PDF has 51 pages — maximum allowed is 50/)
+})
+
+test('student uploads accept five pages and reject six or a false page count', async () => {
+    const five = await pdf(5)
+    await assert.doesNotReject(checkStudentUploadPages({ buffer: five, mimeType: 'application/pdf', pageCount: 5 }))
+    await rejects(checkStudentUploadPages({ buffer: await pdf(6), mimeType: 'application/pdf', pageCount: 5 }),
+        /1 to 5 pages/)
+    await rejects(checkStudentUploadPages({ buffer: five, mimeType: 'application/pdf', pageCount: 1 }),
+        /does not match/)
+    await rejects(checkStudentUploadPages({ buffer: five, mimeType: 'image/jpeg', pageCount: 1 }),
+        /does not match/)
+    await rejects(checkStudentUploadPages({ buffer: await photo(), mimeType: 'image/jpeg', pageCount: 2 }),
+        /does not match/)
 })
 
 test('an encrypted PDF with no opening password enters the original PDF checks', async () => {

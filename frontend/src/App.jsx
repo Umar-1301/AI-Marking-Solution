@@ -1,8 +1,9 @@
-import { useState, useCallback } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { flushSync } from 'react-dom'
 import { BrowserRouter, Routes, Route, Navigate, NavLink, useNavigate } from 'react-router-dom'
 import { AuthProvider, useAuth } from './context/AuthContext'
 import { useInactivityTimer } from './hooks/useInactivityTimer'
+import useCompactView from './hooks/useCompactView'
 import InactivityModal from './components/InactivityModal'
 import Home from './pages/Home'
 import Login from './pages/Login'
@@ -13,6 +14,7 @@ import SelectQuestion from './pages/SelectQuestion'
 import StudentFeedback from './pages/StudentFeedback'
 import ReviewClass from './pages/ReviewClass'
 import ReviewEssay from './pages/ReviewEssay'
+import PreviousSessions from './pages/PreviousSessions'
 import './App.css'
 
 function ProtectedRoute({ children }) {
@@ -23,6 +25,11 @@ function ProtectedRoute({ children }) {
 function PublicRoute({ children }) {
     const { user } = useAuth()
     return user ? <Navigate to="/" replace /> : children
+}
+
+function DesktopOnlyRoute({ children }) {
+    const isCompact = useCompactView()
+    return isCompact ? <Navigate to="/" replace /> : children
 }
 
 // True for a plain left-click with no modifier keys — the same check
@@ -56,15 +63,45 @@ function navigateWithTransition(navigate, to) {
 function Header() {
     const { user, logout } = useAuth()
     const navigate = useNavigate()
+    const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+    const headerRef = useRef(null)
+    const menuButtonRef = useRef(null)
 
-    const handleNavClick = (to) => (event) => {
+    useEffect(() => {
+        if (!mobileMenuOpen) return
+
+        const closeOnOutsideClick = (event) => {
+            if (!headerRef.current?.contains(event.target)) setMobileMenuOpen(false)
+        }
+        const closeOnEscape = (event) => {
+            if (event.key === 'Escape') {
+                setMobileMenuOpen(false)
+                menuButtonRef.current?.focus()
+            }
+        }
+
+        document.addEventListener('pointerdown', closeOnOutsideClick)
+        document.addEventListener('keydown', closeOnEscape)
+        return () => {
+            document.removeEventListener('pointerdown', closeOnOutsideClick)
+            document.removeEventListener('keydown', closeOnEscape)
+        }
+    }, [mobileMenuOpen])
+
+    const handleNavClick = (to, fromMobileMenu = false) => (event) => {
         if (!isPlainLeftClick(event)) return
         event.preventDefault()
+        if (fromMobileMenu) setMobileMenuOpen(false)
         navigateWithTransition(navigate, to)
     }
 
+    const handleMobileLogout = () => {
+        setMobileMenuOpen(false)
+        logout()
+    }
+
     return (
-        <header className="header">
+        <header ref={headerRef} className={`header${user ? ' header--authenticated' : ''}`}>
             <div className="header-inner">
                 <div className="brand">
                     <div className="brand-icon">
@@ -76,15 +113,40 @@ function Header() {
                     </div>
                     <span className="brand-name">KLASSIO</span>
                     <span className="brand-badge">Beta</span>
+                    {user && (
+                        <NavLink
+                            to="/"
+                            className="mobile-brand-home"
+                            aria-label="KLASSIO home"
+                            onClick={handleNavClick('/', true)}
+                        />
+                    )}
                 </div>
 
                 {user && (
+                    <button
+                        ref={menuButtonRef}
+                        type="button"
+                        className="mobile-menu-toggle"
+                        aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+                        aria-expanded={mobileMenuOpen}
+                        aria-controls="mobile-header-menu"
+                        onClick={() => setMobileMenuOpen(open => !open)}
+                    >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                            <path d="M4 6h16M4 12h16M4 18h16" />
+                        </svg>
+                    </button>
+                )}
+
+                {user && (
                     <nav className="header-nav">
-                        {/* Scoped to just these two links — the app's only persistent nav
+                        {/* Scoped to the desktop links — the app's persistent nav
                             destinations. Every other navigation (Home into a marking
                             session, back buttons, etc.) is process flow, not nav, and
                             stays untransitioned. See the scale+fade rules in index.css. */}
                         <NavLink to="/" end className="header-nav-link" onClick={handleNavClick('/')}>Home</NavLink>
+                        <NavLink to="/marking-sessions" className="header-nav-link" onClick={handleNavClick('/marking-sessions')}>Sessions</NavLink>
                         <NavLink to="/create-class" className="header-nav-link" onClick={handleNavClick('/create-class')}>Create Class</NavLink>
                     </nav>
                 )}
@@ -103,6 +165,21 @@ function Header() {
                     </div>
                 )}
             </div>
+            {user && (
+                <nav
+                    id="mobile-header-menu"
+                    className="mobile-header-menu"
+                    aria-label="Navigation menu"
+                    data-open={mobileMenuOpen}
+                    inert={!mobileMenuOpen}
+                >
+                    <div className="mobile-menu-items">
+                        <NavLink to="/" end className="mobile-menu-link" onClick={handleNavClick('/', true)}>Home</NavLink>
+                        <NavLink to="/marking-sessions" className="mobile-menu-link" onClick={handleNavClick('/marking-sessions', true)}>Sessions</NavLink>
+                        <button type="button" className="mobile-menu-link mobile-menu-signout" onClick={handleMobileLogout}>Sign out</button>
+                    </div>
+                </nav>
+            )}
         </header>
     )
 }
@@ -152,14 +229,18 @@ function AppContent() {
                     <Route path="/login"  element={<PublicRoute><Login /></PublicRoute>} />
                     <Route path="/signup" element={<PublicRoute><Signup /></PublicRoute>} />
                     <Route path="/"             element={<ProtectedRoute><Home /></ProtectedRoute>} />
-                    <Route path="/create-class"          element={<ProtectedRoute><CreateClass /></ProtectedRoute>} />
+                    <Route path="/create-class"          element={<ProtectedRoute><DesktopOnlyRoute><CreateClass /></DesktopOnlyRoute></ProtectedRoute>} />
+                    <Route path="/marking-sessions" element={<ProtectedRoute><PreviousSessions /></ProtectedRoute>} />
+                    <Route path="/marking-sessions/:lessonId" element={<ProtectedRoute><DesktopOnlyRoute><StudentFeedback fromSessions /></DesktopOnlyRoute></ProtectedRoute>} />
+                    <Route path="/marking-sessions/:lessonId/review" element={<ProtectedRoute><DesktopOnlyRoute><ReviewClass fromSessions /></DesktopOnlyRoute></ProtectedRoute>} />
+                    <Route path="/marking-sessions/:lessonId/review/:studentId" element={<ProtectedRoute><DesktopOnlyRoute><ReviewEssay fromSessions /></DesktopOnlyRoute></ProtectedRoute>} />
                     <Route path="/student-marking/:lessonId" element={<ProtectedRoute><StudentMarking /></ProtectedRoute>} />
                     <Route path="/select-question/:lessonId" element={<ProtectedRoute><SelectQuestion /></ProtectedRoute>} />
-                    <Route path="/student-feedback/:lessonId" element={<ProtectedRoute><StudentFeedback /></ProtectedRoute>} />
+                    <Route path="/student-feedback/:lessonId" element={<ProtectedRoute><DesktopOnlyRoute><StudentFeedback /></DesktopOnlyRoute></ProtectedRoute>} />
                     {/* Teacher review: the backend's TEACHER_REVIEW_ENABLED flag
                         gates it; the page says so when it's off. */}
-                    <Route path="/review/:lessonId" element={<ProtectedRoute><ReviewClass /></ProtectedRoute>} />
-                    <Route path="/review/:lessonId/:studentId" element={<ProtectedRoute><ReviewEssay /></ProtectedRoute>} />
+                    <Route path="/review/:lessonId" element={<ProtectedRoute><DesktopOnlyRoute><ReviewClass /></DesktopOnlyRoute></ProtectedRoute>} />
+                    <Route path="/review/:lessonId/:studentId" element={<ProtectedRoute><DesktopOnlyRoute><ReviewEssay /></DesktopOnlyRoute></ProtectedRoute>} />
                     <Route path="*"                      element={<Navigate to="/" replace />} />
                 </Routes>
             </div>

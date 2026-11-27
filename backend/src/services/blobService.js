@@ -35,6 +35,20 @@ function blobPathFor(teacherId, lessonId, studentId, fileName) {
     return `${teacherId}/${lessonId}/${studentId}/${fileName}`
 }
 
+export function studentUploadBlobName(teacherId, lessonId, studentId, uploadId, extension) {
+    return blobPathFor(teacherId, lessonId, studentId, `${uploadId}.${extension}`)
+}
+
+export async function getStudentUploadProperties(blobName) {
+    try {
+        const properties = await containerClient.getBlockBlobClient(blobName).getProperties()
+        return { sizeBytes: properties.contentLength, mimeType: properties.contentType }
+    } catch (err) {
+        if (err.statusCode === 404) return null
+        throw err
+    }
+}
+
 export async function generateUploadUrl(teacherId, lessonId, studentId, fileName) {
     const blobPath = blobPathFor(
         teacherId,
@@ -81,9 +95,8 @@ export async function generateUploadUrl(teacherId, lessonId, studentId, fileName
     return blockBlobClient.generateSasUrl(sasOptions)
 }
 
-// Finds the most recently uploaded Blob for this student. Choosing the most
-// recent Blob is necessary because uploading a replacement with a different
-// filename leaves the previous Blob under the same student prefix.
+// Finds the most recently uploaded Blob for this student. This is retained for
+// callers that do not use the saved-upload receipt.
 export async function findStudentUpload(teacherId, lessonId, studentId) {
     const prefix = `${teacherId}/${lessonId}/${studentId}/`
     let latestBlob = null
@@ -122,17 +135,15 @@ export async function findStudentUpload(teacherId, lessonId, studentId) {
         size: latestBlob.properties.contentLength,
     }
 }
-// Taking the prefix defined at the top, we loop through the entirety of that blob, and 
-// return the newest blob based on the last modified date. This is necessary because if a 
-// student uploads a new file with a different name, the old file will still exist in the blob 
-// storage, and we want to return the most recent one.
-
-
 export async function downloadStudentWork(blobName) {
     const blockBlobClient = containerClient.getBlockBlobClient(blobName)
 
     return blockBlobClient.downloadToBuffer()
 }
-// This function takes a blob name and downloads the contents of that blob to a buffer, which can then be 
-// used for further processing or returned to the client.
+
+// Called only with a blob name from an owned lesson_uploads receipt. Including
+// snapshots lets a deleted page's former PDF disappear from the container too.
+export async function deleteStudentWork(blobName) {
+    return containerClient.getBlockBlobClient(blobName).deleteIfExists({ deleteSnapshots: 'include' })
+}
 

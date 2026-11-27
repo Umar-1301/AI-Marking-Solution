@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import serviceBusClient from './index.js'
-import { lessonDb, markingDb, markingJobDb, modelMarkingJobDb } from './SQL/index.js'
+import { lessonDb, lessonUploadDb, markingDb, markingJobDb, markingOcrPageDb, modelMarkingJobDb } from './SQL/index.js'
 import { findStudentUpload, downloadStudentWork } from './blob/index.js'
 import {
     getMarkFromAIWithSchemeText,
@@ -10,7 +10,7 @@ import {
     checkStudentFile, checkUploadedSize, StudentFileValidationError,
 } from './security/fileSecurity.js'
 import { validateStudentFile } from './security/validateFile.js'
-import { buildOcrPdfChunks, mapOcrPagesToJobs } from './utils/pdfBatch.js'
+import { buildOcrPdfChunks, pageResultsForChunk } from './utils/pdfBatch.js'
 import { sanitizeAIResult } from './utils/sanitize.js'
 import { cleanStudentOcr } from './security/ocrText.js'
 import { resolveScheme, resolveThreadExtraction } from './utils/markingContext.js'
@@ -45,6 +45,19 @@ function throwIfAborted(signal) {
     if (signal.aborted) throw signal.reason ?? new Error('Student marking attempt stopped')
 }
 
+async function uploadedWorkFor(job) {
+    const saved = await lessonUploadDb.findForStudent(job.lessonId, job.studentId, job.teacherId)
+    if (saved) return {
+        blobName: saved.blob_name,
+        fileName: saved.blob_name.split('/').pop(),
+        sourceName: saved.file_name,
+        mimeType: saved.mime_type,
+        size: saved.size_bytes,
+    }
+    // Jobs submitted before the session migration have no upload receipt.
+    return findStudentUpload(job.teacherId, job.lessonId, job.studentId)
+}
+
 export async function processMarkingRequest(job, attemptId, deadlineAt, signal) {
     const { jobId, teacherId, lessonId, studentId } = job ?? {}
     logMarkStart(job)
@@ -57,7 +70,7 @@ export async function processMarkingRequest(job, attemptId, deadlineAt, signal) 
     if (!ocrRow) throw new Error('Stored mark scheme not found')
     throwIfAborted(signal)
 
-    const upload = await findStudentUpload(teacherId, lessonId, studentId)
+    const upload = await uploadedWorkFor(job)
     if (!upload) throw new Error('No uploaded work found for queued student')
     throwIfAborted(signal)
 
@@ -71,6 +84,7 @@ export async function processMarkingRequest(job, attemptId, deadlineAt, signal) 
         originalname: upload.fileName,
         mimetype: upload.mimeType,
     }))
+    if (upload.sourceName) file.sourceName = upload.sourceName
 
     const scheme = resolveScheme(ocrRow)
     const threadExtraction = resolveThreadExtraction(ocrRow)
@@ -129,7 +143,7 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
     const prepared = await Promise.all(batch.map(async job => {
         try {
             throwIfAborted(signal)
-            const upload = await findStudentUpload(job.teacherId, job.lessonId, job.studentId)
+            const upload = await uploadedWorkFor(job)
             if (!upload) throw new Error(`No uploaded work found for job ${job.jobId}`)
             checkUploadedSize(upload.size)
             const buffer = await downloadStudentWork(upload.blobName, signal)
@@ -137,7 +151,8 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
             const file = await validateStudentFile(await checkStudentFile({
                 buffer, originalname: upload.fileName, mimetype: upload.mimeType,
             }))
-            return { job, file }
+            if (upload.sourceName) file.sourceName = upload.sourceName
+            return { job, file, blobName: upload.blobName }
         } catch (err) {
             if (!(err instanceof StudentFileValidationError)) throw err
             await markingJobDb.rejectInvalidFile(job.jobId, attemptId, err.message)
@@ -154,83 +169,81 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
         logInfo(`[STUDENT job=${job.jobId} attempt=${attemptId}] stage=ocr status=started pages=${file.pageCount}`)
     }
 
-    const chunks = await buildOcrPdfChunks(entries)
-    const textByPage = new Map()
-    const emptyPages = new Set()
+    for (const { job, file, blobName } of entries) {
+        await markingOcrPageDb.ensure(job, attemptId, blobName, file.pageCount)
+    }
+
+    async function performChunk(chunk) {
+        await markingOcrPageDb.beginChunk(chunk.pages, attemptId)
+        let results
+        try {
+            const response = await getStudentOcrPdf(chunk, { signal, deadlineAt })
+            results = pageResultsForChunk(chunk, response)
+        } catch (err) {
+            if (signal.aborted) throw err
+            logInfo(`OCR request for ${chunk.pages.length} page(s) needs retry: ${err.message}`)
+            results = chunk.pages.map(page => ({ ...page, error: err.message }))
+        }
+        await markingOcrPageDb.finishChunk(results, attemptId)
+    }
+
+    const initial = []
+    for (const entry of entries) {
+        const rows = await markingOcrPageDb.list(entry.job.jobId, attemptId)
+        initial.push({ ...entry, pageIndexes: rows.filter(row =>
+            row.status !== 'complete' && row.attempt_count < 3).map(row => row.page_index) })
+    }
+    const chunks = await buildOcrPdfChunks(initial)
     const ocrStarted = Date.now()
     for (const chunk of chunks) {
-        let response
-        for (let attempt = 1; attempt <= 2; attempt++) {
-            try {
-                response = await getStudentOcrPdf(chunk, { signal, deadlineAt })
-                if (response?.page_count !== chunk.pages.length) {
-                    throw new Error(`Batch OCR returned ${response?.page_count ?? 'no'} pages for ${chunk.pages.length} PDF pages`)
-                }
-                break
-            } catch (err) {
-                if (attempt === 2 || signal.aborted ||
-                    !/returned HTTP 5\d\d|AI service request failed/.test(err.message)) throw err
-                logInfo(`Batch OCR attempt ${attempt} failed; retrying once: ${err.message}`)
-                await new Promise(resolve => setTimeout(resolve, 1000))
-            }
-        }
-        const students = response?.students
-        const emptyKeys = response?.empty_slot_keys ?? []
-        if (!Array.isArray(students) || !Array.isArray(emptyKeys) ||
-            students.length + emptyKeys.length !== chunk.pages.length) {
-            throw new Error('Batch OCR did not account for every PDF page')
-        }
-        const expected = new Set(chunk.pages.map(page => page.key))
-        for (const row of students) {
-            if (typeof row?.slot_key !== 'string' ||
-                typeof row.handwritten_work !== 'string' ||
-                !row.handwritten_work.trim() || textByPage.has(row.slot_key) ||
-                !expected.has(row.slot_key)) {
-                throw new Error('Batch OCR returned an invalid page mapping')
-            }
-            textByPage.set(row.slot_key, row.handwritten_work)
-        }
-        for (const key of emptyKeys) {
-            if (typeof key !== 'string' || !expected.has(key) ||
-                textByPage.has(key) || emptyPages.has(key)) {
-                throw new Error('Batch OCR returned an invalid empty page mapping')
-            }
-            emptyPages.add(key)
-        }
-        if (chunk.pages.some(page => !textByPage.has(page.key) && !emptyPages.has(page.key))) {
-            throw new Error('Batch OCR omitted a PDF page')
-        }
+        throwIfAborted(signal)
+        await performChunk(chunk)
     }
-    const { textByJob, emptyByJob } = mapOcrPagesToJobs(entries, textByPage)
-    for (const [jobId, text] of textByJob) {
-        const clean = cleanStudentOcr(text)
-        if (clean.trim()) textByJob.set(jobId, clean)
-        else {
-            textByJob.delete(jobId)
-            emptyByJob.add(jobId)
-        }
-    }
-    if (!OCR_RETRY_ENABLED && emptyByJob.size) {
-        throw new Error('Batch OCR returned empty student text')
-    }
-    logInfo(`Batch OCR complete: ${chunks.length} requests, ${textByJob.size} student texts, ${emptyByJob.size} empty files in ${Date.now() - ocrStarted} ms`)
-    for (const { job } of entries) {
-        logInfo(`[STUDENT job=${job.jobId} attempt=${attemptId}] stage=ocr status=${emptyByJob.has(job.jobId) ? 'empty' : 'verified'} characters=${textByJob.get(job.jobId)?.length ?? 0}`)
-    }
-    throwIfAborted(signal)
 
-    for (const { job } of entries.filter(({ job }) => emptyByJob.has(job.jobId))) {
-        const status = await markingJobDb.markOcrEmpty(job.jobId, attemptId)
-        pending.delete(job.jobId)
-        logInfo(`Empty OCR for job ${job.jobId}, try ${job.tryId}: ${status === 'queued'
-            ? 'queued for priority OCR retry' : 'failed after maximum tries'}`)
+    // A retry request contains exactly one original page. Its key retains
+    // the student's original page index even though the new PDF has one page.
+    for (let round = 0; round < 2; round++) {
+        const retryPages = []
+        for (const entry of entries) {
+            const rows = await markingOcrPageDb.list(entry.job.jobId, attemptId)
+            for (const row of rows) {
+                if (row.status !== 'complete' && row.attempt_count < 3) {
+                    retryPages.push({ entry, pageIndex: row.page_index })
+                }
+            }
+        }
+        if (!retryPages.length) break
+        for (const { entry, pageIndex } of retryPages) {
+            throwIfAborted(signal)
+            const [chunk] = await buildOcrPdfChunks([{ ...entry, pageIndexes: [pageIndex] }])
+            await performChunk(chunk)
+        }
     }
+    const textByJob = new Map()
+    let exhausted = 0
+    throwIfAborted(signal)
+    for (const { job, file } of entries) {
+        const rows = await markingOcrPageDb.list(job.jobId, attemptId)
+        if (rows.length !== file.pageCount) throw new Error('OCR page count changed')
+        const missing = rows.filter(row => row.status !== 'complete' || !row.ocr_text)
+        if (missing.length) {
+            if (missing.some(row => row.attempt_count < 3)) {
+                throw new Error('OCR page retry stopped before all attempts finished')
+            }
+            await markingJobDb.failOcrPages(job.jobId, attemptId, missing.map(row => row.page_index))
+            pending.delete(job.jobId)
+            exhausted++
+            continue
+        }
+        textByJob.set(job.jobId, rows.map(row => row.ocr_text).join('\n\n'))
+    }
+    logInfo(`Batch OCR complete: ${chunks.length} initial requests, ${textByJob.size} student texts, ${exhausted} exhausted students in ${Date.now() - ocrStarted} ms`)
 
     const validEntries = entries.filter(({ job }) => textByJob.has(job.jobId))
     for (const { job, file } of validEntries) {
         throwIfAborted(signal)
         const ocrId = await modelMarkingJobDb.handoffOcr(
-            job, attemptId, file, textByJob.get(job.jobId)
+            job, attemptId, file, textByJob.get(job.jobId), true
         )
         pending.delete(job.jobId)
         logInfo(`[STUDENT job=${job.jobId} attempt=${attemptId}] stage=ocr_stored status=complete ocr_id=${ocrId} characters=${textByJob.get(job.jobId).length}`)
@@ -243,7 +256,7 @@ async function runBatchWork(batch, attemptId, deadlineAt, signal, pending) {
             logInfo(`[STUDENT job=${job.jobId}] stage=marking_queue status=publish_retry_pending error=${err.message}`)
         }
     }
-    return { handedOff: validEntries.length, empty: emptyByJob.size,
+    return { handedOff: validEntries.length, empty: exhausted,
         invalid: batch.length - entries.length }
 }
 
@@ -471,15 +484,13 @@ async function handleMessage(receiver, message) {
 
 export function startMarkingWorker() {
     const receiver = serviceBusClient.createReceiver(QUEUE_NAME, {
-        maxAutoLockRenewalDurationInMs: MARKING_OCR_BATCH_SIZE > 1
-            ? MARKING_BATCH_TIMEOUT_MS + 5 * 60 * 1000
-            : MARKING_LOCK_RENEWAL_MS,
+        maxAutoLockRenewalDurationInMs: MARKING_BATCH_TIMEOUT_MS + 5 * 60 * 1000,
     })
 
     receiver.subscribe({
-        processMessage: message => MARKING_OCR_BATCH_SIZE > 1
-            ? handleBatchMessage(receiver, message)
-            : handleMessage(receiver, message),
+        // Even a one-student claim uses the page-aware OCR path, so a
+        // multi-page PDF cannot bypass individual page retries.
+        processMessage: message => handleBatchMessage(receiver, message),
         processError: async (args) => {
             logInfo(`Error receiving from "${QUEUE_NAME}": ${args.error.message}`)
         },
@@ -490,9 +501,7 @@ export function startMarkingWorker() {
     // each essay the AI service runs its specialist calls in parallel, capped
     // by its own OPENAI_MAX_IN_FLIGHT gate.
     }, { autoCompleteMessages: false,
-        maxConcurrentCalls: MARKING_OCR_BATCH_SIZE > 1
-            ? MARKING_OCR_BATCH_CONCURRENCY
-            : MARKING_MAX_CONCURRENT })
+        maxConcurrentCalls: MARKING_OCR_BATCH_CONCURRENCY })
 
     logInfo(`Subscribed to "${QUEUE_NAME}" — batch size ${MARKING_OCR_BATCH_SIZE}, OCR batch concurrency ${MARKING_OCR_BATCH_CONCURRENCY}, per-teacher model slots ${MARKING_MODEL_CONCURRENCY}.`)
 

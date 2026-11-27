@@ -6,7 +6,7 @@ import {
     checkStudentFile, StudentFileValidationError,
 } from '../security/fileSecurity.js'
 import { validateStudentFile } from '../security/validateFile.js'
-import { buildOcrPdfChunks, mapOcrPagesToJobs } from '../utils/pdfBatch.js'
+import { buildOcrPdfChunks, mapOcrPagesToJobs, pageResultsForChunk } from '../utils/pdfBatch.js'
 
 async function prepare(buffer, originalname, mimetype) {
     return validateStudentFile(await checkStudentFile({ buffer, originalname, mimetype }))
@@ -53,7 +53,7 @@ test('JPEG, PNG, WebP and multi-page PDF join in source order across six-page ch
     assert.equal(emptyByJob.size, 0)
 })
 
-test('bad filename, MIME mismatch, unreadable image and oversized PDF fail validation', async () => {
+test('bad filename, MIME mismatch, unreadable image and six-page PDF fail validation', async () => {
     const jpeg = await sharp({ create: { width: 20, height: 20, channels: 3,
         background: 'white' } }).jpeg().toBuffer()
     await assert.rejects(prepare(jpeg, 'bad.name.jpg', 'image/jpeg'), StudentFileValidationError)
@@ -61,18 +61,57 @@ test('bad filename, MIME mismatch, unreadable image and oversized PDF fail valid
     await assert.rejects(prepare(Buffer.from('not an image'), 'bad.jpg', 'image/jpeg'),
         StudentFileValidationError)
     const pdf = await PDFDocument.create()
-    for (let index = 0; index < 31; index++) pdf.addPage([80, 100])
+    for (let index = 0; index < 6; index++) pdf.addPage([80, 100])
     await assert.rejects(checkStudentFile({
         buffer: Buffer.from(await pdf.save()), originalname: 'too-long.pdf',
         mimetype: 'application/pdf',
     }), StudentFileValidationError)
 })
 
-test('a 30-page student PDF uses five six-page OCR requests', async () => {
+test('a five-page student PDF keeps its page indexes in one OCR request', async () => {
     const pdf = await PDFDocument.create()
-    for (let index = 0; index < 30; index++) pdf.addPage([80, 100])
+    for (let index = 0; index < 5; index++) pdf.addPage([80, 100])
     const file = await prepare(Buffer.from(await pdf.save()), 'student.pdf', 'application/pdf')
     const chunks = await buildOcrPdfChunks([{ job: { jobId: 'student-job' }, file }])
-    assert.deepEqual(chunks.map(chunk => chunk.pages.length), [6, 6, 6, 6, 6])
-    assert.equal(chunks[4].pages[5].key, 'student-job:page:29')
+    assert.deepEqual(chunks.map(chunk => chunk.pages.length), [5])
+    assert.equal(chunks[0].pages[4].key, 'student-job:page:4')
+})
+
+test('retrying a single PDF page retains its original student and page index', async () => {
+    const pdf = await PDFDocument.create()
+    for (let index = 0; index < 3; index++) pdf.addPage([80, 100])
+    const file = await prepare(Buffer.from(await pdf.save()), 'student.pdf', 'application/pdf')
+    const [chunk] = await buildOcrPdfChunks([{
+        job: { jobId: 'student-3' }, file, pageIndexes: [2],
+    }])
+    assert.equal((await PDFDocument.load(chunk.buffer)).getPageCount(), 1)
+    assert.deepEqual(chunk.pages.map(page => page.key), ['student-3:page:2'])
+    assert.deepEqual(pageResultsForChunk(chunk, {
+        page_count: 1,
+        students: [{ slot_key: 'student-3:page:2', handwritten_work: 'Recovered answer' }],
+        empty_slot_keys: [], failed_pages: [],
+    }).map(page => [page.pageIndex, page.text]), [[2, 'Recovered answer']])
+})
+
+test('empty and failed pages stay unresolved; a missing or duplicate page fails mapping', () => {
+    const chunk = { pages: [
+        { jobId: 'student-3', pageIndex: 0, key: 'student-3:page:0' },
+        { jobId: 'student-3', pageIndex: 1, key: 'student-3:page:1' },
+        { jobId: 'student-3', pageIndex: 2, key: 'student-3:page:2' },
+    ] }
+    const response = {
+        page_count: 3,
+        students: [{ slot_key: 'student-3:page:0', handwritten_work: 'First' }],
+        empty_slot_keys: ['student-3:page:1'],
+        failed_pages: [{ slot_key: 'student-3:page:2', error: 'OCR page citation did not match' }],
+    }
+    const pages = pageResultsForChunk(chunk, response)
+    assert.deepEqual(pages.map(page => page.text), ['First', null, null])
+    assert.deepEqual(pages.map(page => page.pageIndex), [0, 1, 2])
+    assert.throws(() => pageResultsForChunk(chunk, {
+        ...response, empty_slot_keys: ['student-3:page:0'],
+    }), /invalid empty page mapping/)
+    assert.throws(() => pageResultsForChunk(chunk, {
+        ...response, failed_pages: [],
+    }), /omitted a PDF page/)
 })

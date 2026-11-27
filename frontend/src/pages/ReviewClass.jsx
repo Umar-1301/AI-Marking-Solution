@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { getLesson, getReviewList } from '../services/api'
 import { reviewOrder } from '../utils/reviewOrder'
 import { couldBeText, markText } from '../utils/reviewText'
+import { feedbackPath, reviewPath } from '../utils/sessionRoutes'
 
 const STATUS_LABELS = {
   needs_checking: 'Needs checking',
@@ -13,7 +14,7 @@ const STATUS_LABELS = {
 }
 
 
-function EssayRow({ item, lessonId }) {
+function EssayRow({ item, lessonId, fromSessions }) {
   const couldBe = item.review ? null : couldBeText(item.level, item.borderlineLevels)
   const base = markText(item.level, item.mark, item.maxMark)
   const suggested = base && couldBe ? `${base} (${couldBe})` : base
@@ -23,7 +24,7 @@ function EssayRow({ item, lessonId }) {
 
   return (
     <li>
-      <Link className="review-class-row" to={`/review/${lessonId}/${item.studentId}`}>
+      <Link className="review-class-row" to={reviewPath(lessonId, fromSessions, item.studentId)}>
         <span className="review-class-name">
           {item.studentName}
           {item.wrongQuestion && <span className="review-class-wrong-question">Different question?</span>}
@@ -41,7 +42,7 @@ function EssayRow({ item, lessonId }) {
   )
 }
 
-function ReviewClass() {
+function ReviewClass({ fromSessions = false }) {
   const { lessonId } = useParams()
   const navigate = useNavigate()
   const [lesson, setLesson] = useState(null)
@@ -53,7 +54,7 @@ function ReviewClass() {
     getReviewList(lessonId).then(setList).catch(setError)
   }, [lessonId])
 
-  const backToFeedback = () => navigate(`/student-feedback/${lessonId}`)
+  const backToFeedback = () => navigate(feedbackPath(lessonId, fromSessions))
 
   const header = (
     <div className="marking-header">
@@ -100,7 +101,7 @@ function ReviewClass() {
               </div>
             </div>
             {firstToReview ? (
-              <Link className="review-primary-btn review-start-btn" to={`/review/${lessonId}/${firstToReview.studentId}`}>
+              <Link className="review-primary-btn review-start-btn" to={reviewPath(lessonId, fromSessions, firstToReview.studentId)}>
                 {reviewed === 0 ? 'Start reviewing' : 'Carry on reviewing'}
               </Link>
             ) : (
@@ -113,7 +114,7 @@ function ReviewClass() {
           </p>
 
           <ul className="review-class-list">
-            {items.map(item => <EssayRow key={item.studentId} item={item} lessonId={lessonId} />)}
+            {items.map(item => <EssayRow key={item.studentId} item={item} lessonId={lessonId} fromSessions={fromSessions} />)}
           </ul>
         </>
       )}

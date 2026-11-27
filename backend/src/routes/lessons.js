@@ -1,10 +1,14 @@
 import express from 'express'
+import { randomUUID } from 'node:crypto'
 import multer from 'multer'
+import { fileTypeFromBuffer } from 'file-type'
+import heicConvert from 'heic-convert'
+import sharp from 'sharp'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import config from '../config/index.js'
-import { lessonDb, markingDb, markingJobDb, classDb, reviewDb } from '../db/index.js'
+import { lessonDb, lessonUploadDb, markingDb, markingJobDb, classDb, reviewDb } from '../db/index.js'
 import {
     checkSummary,
     checkedMarks,
@@ -29,12 +33,15 @@ import {
     logMarkAiReturned, logMarkStored, logMarkFailed,
 } from '../logging/markingLogger.js'
 import {
-    generateUploadUrl,
+    deleteStudentWork,
     downloadStudentWork,
-    findStudentUpload,
+    generateUploadUrl,
+    getStudentUploadProperties,
+    studentUploadBlobName,
 } from '../services/blobService.js'
 import { sendStudentMarkingRequest } from '../services/queueService.js'
 import { selectedDescriptorThreads } from '../services/descriptorThreadMap.js'
+import { checkStudentUploadPages, FileRejectedError } from '../services/fileChecks.js'
 
 const router = express.Router()
 
@@ -61,6 +68,24 @@ const upload = multer({
 
 const SLOTS = [{ field: 'markScheme', label: 'Mark Scheme' }]
 const STUDENT_MARK_SLOTS = [{ field: 'studentWork', label: 'Student Work' }]
+const UPLOAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+const MAX_STUDENT_UPLOAD_BYTES = 5 * 1024 * 1024
+const HEIC_TYPES = new Set(['image/heic', 'image/heif'])
+
+// Saved work is only ever served back as one of these types, and only when
+// the bytes match. The stored mime type came from the browser's PUT, so it is
+// not trusted on its own.
+const SAVED_WORK_SIGNATURES = {
+    'application/pdf': bytes => bytes.subarray(0, 5).toString('latin1') === '%PDF-',
+    'image/jpeg': bytes => bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff,
+    'image/png': bytes => bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+    'image/webp': bytes => bytes.subarray(0, 4).toString('latin1') === 'RIFF' && bytes.subarray(8, 12).toString('latin1') === 'WEBP',
+}
+
+function positiveIds(...values) {
+    const ids = values.map(Number)
+    return ids.every(id => Number.isSafeInteger(id) && id > 0) ? ids : null
+}
 
 // Parses structured_scheme and returns the Question object at
 // selected_question_index (or the first question if none selected yet).
@@ -108,6 +133,22 @@ router.get('/:id', async (req, res, next) => {
     }
 })
 
+router.get('/:id/uploads', async (req, res, next) => {
+    try {
+        const lesson = await lessonDb.findLesson(req.params.id, req.user.id)
+        if (!lesson) return res.status(404).json({ error: 'Session not found' })
+        const uploads = await lessonUploadDb.listForLesson(req.params.id, req.user.id)
+        res.json(uploads.map(row => ({
+            studentId: row.student_id,
+            fileName: row.file_name,
+            pageCount: row.page_count,
+            uploadedAt: row.uploaded_at,
+        })))
+    } catch (err) {
+        next(err)
+    }
+})
+
 // GET /lessons/:id/ocr — return the selected question's extracted mark scheme
 // and compact descriptor-to-thread map, not the full thread extraction.
 // Falls back to { scheme: null, ocr_text } if there's no usable
@@ -118,7 +159,13 @@ router.get('/:id/ocr', async (req, res, next) => {
         if (!row) return res.status(404).json({ error: 'Lesson not found' })
 
         const question = getSelectedQuestion(row)
-        if (!question) return res.json({ scheme: null, ocr_text: row.ocr_text })
+        const selectedQuestion = {
+            id: String(row.selected_question_index ?? 0),
+            number: question?.question_number ?? null,
+            text: row.confirmed_question_text?.trim() || question?.description || null,
+            marks: question?.marks ?? null,
+        }
+        if (!question) return res.json({ scheme: null, ocr_text: row.ocr_text, selectedQuestion })
 
         res.json({
             scheme: {
@@ -131,6 +178,7 @@ router.get('/:id/ocr', async (req, res, next) => {
                 row.thread_extraction,
                 question.question_number
             ),
+            selectedQuestion,
         })
     } catch (err) {
         next(err)
@@ -447,10 +495,14 @@ router.get('/:lessonId/job-status', async (req, res, next) => {
 // file bytes never pass through this server (see services/blobService.js).
 router.post('/:lessonId/students/:studentId/upload-url', async (req, res, next) => {
     try {
-        const lessonId = parseInt(req.params.lessonId)
-        const studentId = parseInt(req.params.studentId)
-        const fileName = req.body.fileName
+        const lessonId = Number(req.params.lessonId)
+        const studentId = Number(req.params.studentId)
+        const fileName = req.body?.fileName
 
+        if (!Number.isSafeInteger(lessonId) || lessonId <= 0 ||
+            !Number.isSafeInteger(studentId) || studentId <= 0) {
+            return res.status(400).json({ error: 'Valid lesson and student IDs are required' })
+        }
         if (!fileName || typeof fileName !== 'string' || fileName.length > 255) {
             return res.status(400).json({ error: 'fileName is required' })
         }
@@ -463,9 +515,149 @@ router.post('/:lessonId/students/:studentId/upload-url', async (req, res, next) 
         const valid = await markingDb.validateStudent(studentId, lessonId, req.user.id)
         if (!valid) return res.status(404).json({ error: 'Student not found in this lesson' })
 
-        const uploadUrl = await generateUploadUrl(req.user.id, lessonId, studentId, fileName)
-        res.json({ uploadUrl })
+        const lesson = await lessonDb.findLesson(lessonId, req.user.id)
+        if (lesson.session_submitted_at) {
+            const jobs = await markingJobDb.listLatestForLesson(lessonId, req.user.id)
+            if (!jobs.some(job => job.student_id === studentId && job.status === 'failed')) {
+                return res.status(409).json({ error: 'This session has already been submitted' })
+            }
+        }
+
+        const uploadId = randomUUID()
+        const extension = fileName.split('.').pop().toLowerCase()
+        const storageName = `${uploadId}.${extension}`
+        const uploadUrl = await generateUploadUrl(req.user.id, lessonId, studentId, storageName)
+        res.json({ uploadUrl, uploadId })
     } catch (err) {
+        next(err)
+    }
+})
+
+// The PUT goes straight to Blob Storage. Confirm its exact blob before
+// recording a resumable upload; merely requesting a SAS URL is insufficient.
+router.post('/:lessonId/students/:studentId/upload-complete', async (req, res, next) => {
+    const lessonId = Number(req.params.lessonId)
+    const studentId = Number(req.params.studentId)
+    const { uploadId, fileName, pageCount } = req.body ?? {}
+    if (!Number.isSafeInteger(lessonId) || lessonId <= 0 ||
+        !Number.isSafeInteger(studentId) || studentId <= 0 ||
+        typeof uploadId !== 'string' || !UPLOAD_ID.test(uploadId) ||
+        typeof fileName !== 'string' || validateFilename(fileName) ||
+        !Number.isSafeInteger(pageCount) || pageCount < 1 || pageCount > 5) {
+        return res.status(400).json({ error: 'Invalid upload confirmation' })
+    }
+    try {
+        const extension = fileName.split('.').pop().toLowerCase()
+        const blobName = studentUploadBlobName(req.user.id, lessonId, studentId, uploadId, extension)
+        const properties = await getStudentUploadProperties(blobName)
+        if (!properties || !properties.sizeBytes || properties.sizeBytes > 5 * 1024 * 1024) {
+            return res.status(400).json({ error: 'Student upload is missing or exceeds 5 MB' })
+        }
+        const bytes = await downloadStudentWork(blobName)
+        if (!bytes.length || bytes.length > MAX_STUDENT_UPLOAD_BYTES) {
+            return res.status(400).json({ error: 'Student upload is missing or exceeds 5 MB' })
+        }
+        await checkStudentUploadPages({ buffer: bytes, mimeType: properties.mimeType, pageCount })
+        const previousBlobName = await lessonUploadDb.save(lessonId, studentId, req.user.id, {
+            blobName, fileName, mimeType: properties.mimeType,
+            sizeBytes: properties.sizeBytes, pageCount,
+        })
+        // A student's pages are one PDF Blob. Replacing it after deleting a
+        // page must also remove the old PDF, or the deleted image remains in
+        // storage even though the receipt points at the new one.
+        if (previousBlobName && previousBlobName !== blobName) {
+            await deleteStudentWork(previousBlobName)
+        }
+        res.status(201).json({ studentId, fileName, pageCount })
+    } catch (err) {
+        if (err instanceof FileRejectedError) return res.status(400).json({ error: err.message })
+        if (err.status) return res.status(err.status).json({ error: err.message })
+        next(err)
+    }
+})
+
+// GET /lessons/:lessonId/students/:studentId/upload — return a student's saved
+// work to the teacher who owns it, so the phone camera can show the saved
+// pages again. "Not yours" and "nothing saved" are the same 404.
+router.get('/:lessonId/students/:studentId/upload', async (req, res, next) => {
+    const ids = positiveIds(req.params.lessonId, req.params.studentId)
+    if (!ids) return res.status(400).json({ error: 'Valid lesson and student IDs are required' })
+    const [lessonId, studentId] = ids
+    try {
+        const upload = await lessonUploadDb.findForStudent(lessonId, studentId, req.user.id)
+        if (!upload) return res.status(404).json({ error: 'No saved work for this student' })
+
+        let mimeType = String(upload.mime_type ?? '').split(';')[0].trim().toLowerCase()
+        const matchesType = SAVED_WORK_SIGNATURES[mimeType]
+        if ((!matchesType && !HEIC_TYPES.has(mimeType)) ||
+            !upload.size_bytes || upload.size_bytes > MAX_STUDENT_UPLOAD_BYTES) {
+            return res.status(415).json({ error: 'This saved work can’t be opened in the camera' })
+        }
+
+        // Check the blob's current size before buffering it: the browser
+        // writes it directly, so the recorded size alone is not enough.
+        const properties = await getStudentUploadProperties(upload.blob_name)
+        if (!properties) return res.status(404).json({ error: 'No saved work for this student' })
+        if (!properties.sizeBytes || properties.sizeBytes > MAX_STUDENT_UPLOAD_BYTES) {
+            return res.status(415).json({ error: 'This saved work can’t be opened in the camera' })
+        }
+
+        let bytes
+        try {
+            bytes = await downloadStudentWork(upload.blob_name)
+        } catch (err) {
+            if (err.statusCode === 404) return res.status(404).json({ error: 'No saved work for this student' })
+            throw err
+        }
+        if (bytes.length > MAX_STUDENT_UPLOAD_BYTES) {
+            return res.status(415).json({ error: 'This saved work can’t be opened in the camera' })
+        }
+        if (HEIC_TYPES.has(mimeType)) {
+            // The saved MIME came from a browser PUT, so verify the actual
+            // format before decoding. Return JPEG for browsers that cannot
+            // render HEIC directly; the original Blob is not changed here.
+            const detected = await fileTypeFromBuffer(bytes)
+            if (detected?.mime !== mimeType) {
+                return res.status(415).json({ error: 'This saved work can’t be opened in the camera' })
+            }
+            try {
+                const jpeg = await heicConvert({ buffer: bytes, format: 'JPEG', quality: 0.85 })
+                bytes = await sharp(Buffer.from(jpeg)).rotate()
+                    .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+                    .jpeg({ quality: 85 }).toBuffer()
+            } catch {
+                return res.status(415).json({ error: 'This saved work can’t be opened in the camera' })
+            }
+            mimeType = 'image/jpeg'
+        } else if (!matchesType(bytes)) {
+            return res.status(415).json({ error: 'This saved work can’t be opened in the camera' })
+        }
+
+        res.set({
+            'Content-Type': mimeType,
+            'Content-Length': String(bytes.length),
+            'Content-Disposition': 'attachment; filename="student-work"',
+            'Cache-Control': 'private, no-store',
+        })
+        res.send(bytes)
+    } catch (err) {
+        next(err)
+    }
+})
+
+// DELETE /lessons/:lessonId/students/:studentId/upload — the teacher deleted
+// every saved page in the camera and pressed Submit. Removes the saved-upload
+// record so the student has no work to mark, and deletes its Blob.
+router.delete('/:lessonId/students/:studentId/upload', async (req, res, next) => {
+    const ids = positiveIds(req.params.lessonId, req.params.studentId)
+    if (!ids) return res.status(400).json({ error: 'Valid lesson and student IDs are required' })
+    const [lessonId, studentId] = ids
+    try {
+        const removed = await lessonUploadDb.remove(lessonId, studentId, req.user.id, deleteStudentWork)
+        if (!removed) return res.status(404).json({ error: 'No saved work for this student' })
+        res.status(204).end()
+    } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message })
         next(err)
     }
 })
@@ -488,31 +680,18 @@ router.post('/:lessonId/mark-students', async (req, res, next) => {
     try {
         const scheme = await lessonDb.getOcrText(lessonId, teacherId)
         if (!scheme) return res.status(404).json({ error: 'Lesson not found' })
-
-        // Confirm ownership and that each student has an upload. The worker
-        // downloads and validates the file before OCR.
-        const invalid = await Promise.all(studentIds.map(async studentId => {
-            const valid = await markingDb.validateStudent(studentId, lessonId, teacherId)
-            if (!valid) return studentId
-            const upload = await findStudentUpload(teacherId, lessonId, studentId)
-            return upload ? null : studentId
-        }))
-        const missingId = invalid.find(id => id !== null)
-        if (missingId !== undefined) {
-            return res.status(400).json({
-                error: `Student ${missingId} is not in this lesson or has no uploaded work`,
-                studentId: missingId,
-            })
+        if (!scheme.confirmed_question_text?.trim()) {
+            return res.status(409).json({ error: 'Confirm the question before submitting student work' })
         }
 
-        const rows = await markingJobDb.createQueuedBulk(teacherId, lessonId, studentIds)
+        const { jobs: rows, created } = await lessonDb.submitUploads(lessonId, teacherId, studentIds)
         if (rows.length !== studentIds.length) {
             throw new Error('Not all student marking jobs were created')
         }
 
         // Rows are already durable and recovery-eligible. If a send fails,
         // the recovery scanner publishes it; the client must not resubmit.
-        for (const row of rows) {
+        for (const row of created ? rows : []) {
             try {
                 await sendStudentMarkingRequest({
                     jobId: row.job_id, teacherId, lessonId,
@@ -529,6 +708,7 @@ router.post('/:lessonId/mark-students', async (req, res, next) => {
             jobs: rows.map(row => ({ jobId: row.job_id, studentId: row.student_id })),
         })
     } catch (err) {
+        if (err.status) return res.status(err.status).json({ error: err.message, studentId: err.studentId })
         next(err)
     }
 })
@@ -566,56 +746,23 @@ router.post('/:lessonId/mark-student', async (req, res, next) => {
                 error: 'Lesson not found'
             })
         }
-
-        const validStudent = await markingDb.validateStudent(
-            studentId,
-            lessonId,
-            teacherId
-        )
-        if (!validStudent) {
-            return res.status(404).json({
-                error: 'Student not found in this lesson'
-            })
+        if (!ocrRow.confirmed_question_text?.trim()) {
+            return res.status(409).json({ error: 'Confirm the question before submitting student work' })
         }
 
-        const upload = await findStudentUpload(teacherId, lessonId, studentId)
-        if (!upload) {
-            return res.status(404).json({
-                error: 'No uploaded work found for this student'
-            })
-        }
+        const { jobs, created } = await lessonDb.submitUploads(lessonId, teacherId, [studentId])
+        const job = jobs[0]
 
-        // Create the durable row first so the worker can update it immediately
-        // even if it receives the Service Bus message before this route returns.
-        // If publication fails, remove the still-queued row below.
-        const job = await markingJobDb.createQueued(
-            teacherId,
-            lessonId,
-            studentId
-        )
-
-        try {
-            await sendStudentMarkingRequest({
-                jobId: job.job_id,
-                teacherId,
-                lessonId,
-                studentId,
-            })
-        } catch (queueError) {
+        if (created) {
             try {
-                await markingJobDb.deleteQueued(job.job_id)
-            } catch (cleanupError) {
-                queueError.jobCleanupError = cleanupError
+                await sendStudentMarkingRequest({
+                    jobId: job.job_id, teacherId, lessonId, studentId,
+                })
+                await markingJobDb.markPublished(job.job_id)
+            } catch (err) {
+                // The committed row is recovery-eligible if publication fails.
+                console.error(`Could not publish student marking job ${job.job_id}:`, err)
             }
-            throw queueError
-        }
-
-        // Publication succeeded. If this update fails, the recovery scan may
-        // send a duplicate; the SQL attempt claim makes that safe.
-        try {
-            await markingJobDb.markPublished(job.job_id)
-        } catch (err) {
-            console.error(`Could not record student marking publication ${job.job_id}:`, err)
         }
 
         res.status(202).json({
@@ -629,6 +776,7 @@ router.post('/:lessonId/mark-student', async (req, res, next) => {
 
     } catch (err) {
         logMarkFailed(req, err)
+        if (err.status) return res.status(err.status).json({ error: err.message, studentId: err.studentId })
 
         // Preserve the structured error information supplied by aiService.
         if (

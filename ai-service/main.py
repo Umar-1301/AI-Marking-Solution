@@ -435,7 +435,7 @@ async def student_ocr_pdf_batch(
     } if same_run else None
     try:
         texts = await run_in_threadpool(
-            _with_batch_ocr_cost, extract_student_ocr_pdf, pdf_bytes, len(page_keys), deadline, monitor
+            _with_batch_ocr_cost, extract_student_ocr_pdf, pdf_bytes, len(page_keys), deadline, monitor, True
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -445,10 +445,14 @@ async def student_ocr_pdf_batch(
         "page_count": len(texts),
         "students": [
             {"slot_key": key, "handwritten_work": text}
-            for key, text in zip(page_keys, texts) if text is not None
+            for key, text in zip(page_keys, texts) if isinstance(text, str)
         ],
         "empty_slot_keys": [
             key for key, text in zip(page_keys, texts) if text is None
+        ],
+        "failed_pages": [
+            {"slot_key": key, "error": text["error"]}
+            for key, text in zip(page_keys, texts) if isinstance(text, dict)
         ],
     }
 

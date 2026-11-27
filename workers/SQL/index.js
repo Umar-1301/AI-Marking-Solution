@@ -144,6 +144,111 @@ export const lessonDb = {
         ])).recordset[0],
 }
 
+export const lessonUploadDb = {
+    findForStudent: async (lessonId, studentId, teacherId, e = pool) =>
+        (await exec(e, `
+            SELECT u.blob_name, u.file_name, u.mime_type, u.size_bytes
+            FROM dbo.lesson_uploads AS u
+            JOIN dbo.lessons AS l ON l.id = u.lesson_id
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            JOIN dbo.students AS s ON s.id = u.student_id AND s.class_id = l.class_id
+            WHERE u.lesson_id = @lessonId AND u.student_id = @studentId
+              AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            intParam('teacherId', teacherId)])).recordset[0],
+}
+
+// OCR results are durable per original student page. Every mutation is fenced
+// by the currently owned marking attempt; a delayed response cannot overwrite
+// a page saved by a later worker attempt.
+export const markingOcrPageDb = {
+    ensure: async (job, attemptId, blobName, pageCount) => inTransaction(async transaction => {
+        const owned = (await exec(transaction, `
+            SELECT 1 AS owned FROM dbo.marking_jobs WITH (UPDLOCK, HOLDLOCK)
+            WHERE job_id = @jobId AND attempt_id = @attemptId
+              AND teacher_id = @teacherId AND lesson_id = @lessonId
+              AND student_id = @studentId AND status = N'processing'
+              AND lease_expires_at > SYSUTCDATETIME()
+              AND attempt_deadline_at > SYSUTCDATETIME()
+        `, [uuidParam('jobId', job.jobId), uuidParam('attemptId', attemptId),
+            intParam('teacherId', job.teacherId), intParam('lessonId', job.lessonId),
+            intParam('studentId', job.studentId)])).recordset[0]
+        if (!owned) throw new Error('OCR page initialization lost job ownership')
+        const existing = (await exec(transaction, `
+            SELECT page_index, source_blob_name FROM dbo.marking_ocr_pages WITH (UPDLOCK, HOLDLOCK)
+            WHERE job_id = @jobId ORDER BY page_index
+        `, [uuidParam('jobId', job.jobId)])).recordset
+        if (existing.length) {
+            if (existing.length !== pageCount || existing.some((row, index) =>
+                row.page_index !== index || row.source_blob_name !== blobName)) {
+                throw new Error('Saved OCR pages do not match the student upload')
+            }
+            return
+        }
+        for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+            await exec(transaction, `
+                INSERT INTO dbo.marking_ocr_pages (job_id, page_index, source_blob_name)
+                VALUES (@jobId, @pageIndex, @blobName)
+            `, [uuidParam('jobId', job.jobId), intParam('pageIndex', pageIndex),
+                textParam('blobName', 300, blobName)])
+        }
+    }),
+
+    list: async (jobId, attemptId) => {
+        const rows = (await exec(pool, `
+            SELECT p.page_index, p.status, p.attempt_count, p.ocr_text
+            FROM dbo.marking_ocr_pages AS p
+            JOIN dbo.marking_jobs AS j ON j.job_id = p.job_id
+            WHERE p.job_id = @jobId AND j.attempt_id = @attemptId
+              AND j.status = N'processing' AND j.lease_expires_at > SYSUTCDATETIME()
+              AND j.attempt_deadline_at > SYSUTCDATETIME()
+            ORDER BY p.page_index
+        `, [uuidParam('jobId', jobId), uuidParam('attemptId', attemptId)])).recordset
+        if (!rows.length) throw new Error('OCR page read lost job ownership')
+        return rows
+    },
+
+    beginChunk: async (pages, attemptId) => inTransaction(async transaction => {
+        for (const page of pages) {
+            const result = await exec(transaction, `
+                UPDATE p SET attempt_count = p.attempt_count + 1,
+                    status = N'processing', updated_at = SYSUTCDATETIME()
+                FROM dbo.marking_ocr_pages AS p
+                JOIN dbo.marking_jobs AS j ON j.job_id = p.job_id
+                WHERE p.job_id = @jobId AND p.page_index = @pageIndex
+                  AND p.status <> N'complete' AND p.attempt_count < 3
+                  AND j.attempt_id = @attemptId AND j.status = N'processing'
+                  AND j.lease_expires_at > SYSUTCDATETIME()
+                  AND j.attempt_deadline_at > SYSUTCDATETIME()
+            `, [uuidParam('jobId', page.jobId), intParam('pageIndex', page.pageIndex),
+                uuidParam('attemptId', attemptId)])
+            if (result.rowsAffected[0] !== 1) throw new Error('OCR page attempt is no longer available')
+        }
+    }),
+
+    finishChunk: async (results, attemptId) => inTransaction(async transaction => {
+        for (const page of results) {
+            const text = page.text?.trim() || null
+            const result = await exec(transaction, `
+                UPDATE p SET status = @status, ocr_text = @ocrText,
+                    error_message = @error, updated_at = SYSUTCDATETIME()
+                FROM dbo.marking_ocr_pages AS p
+                JOIN dbo.marking_jobs AS j ON j.job_id = p.job_id
+                WHERE p.job_id = @jobId AND p.page_index = @pageIndex
+                  AND p.status = N'processing' AND p.attempt_count > 0
+                  AND j.attempt_id = @attemptId AND j.status = N'processing'
+                  AND j.lease_expires_at > SYSUTCDATETIME()
+                  AND j.attempt_deadline_at > SYSUTCDATETIME()
+            `, [uuidParam('jobId', page.jobId), intParam('pageIndex', page.pageIndex),
+                uuidParam('attemptId', attemptId),
+                textParam('status', 20, text ? 'complete' : 'retry_needed'),
+                { name: 'ocrText', type: sql.NVarChar(sql.MAX), value: text },
+                { name: 'error', type: sql.NVarChar(500), value: text ? null : String(page.error || 'Empty OCR text').slice(0, 500) }])
+            if (result.rowsAffected[0] !== 1) throw new Error('OCR page result lost job ownership')
+        }
+    }),
+}
+
 // Service Bus carries the job id created by the backend. The worker owns the
 // lifecycle transitions after queueing; SQL remains the durable source of
 // truth read by the backend's status endpoint.
@@ -408,6 +513,31 @@ export const markingJobDb = {
             return row.status
         }),
 
+    failOcrPages: async (jobId, attemptId, pageIndexes) => inTransaction(async transaction => {
+        const pageNumbers = pageIndexes.map(index => index + 1).join(', ')
+        const reason = `OCR could not read page${pageIndexes.length === 1 ? '' : 's'} ${pageNumbers} after 3 tries`
+        const row = (await exec(transaction, `
+            UPDATE dbo.marking_jobs
+            SET status = N'failed', owner_id = NULL, attempt_id = NULL,
+                lease_expires_at = NULL, recovery_due_at = NULL,
+                recovery_enqueued_at = NULL,
+                ${ocrRetryEnabled ? 'ocr_retry_pending = 0,' : ''}
+                error_message = @reason, updated_at = SYSUTCDATETIME()
+            OUTPUT INSERTED.job_id ${ocrRetryEnabled ? ', INSERTED.try_id' : ''}
+            WHERE job_id = @jobId AND attempt_id = @attemptId
+              AND status = N'processing'
+        `, [uuidParam('jobId', jobId), uuidParam('attemptId', attemptId),
+            textParam('reason', 500, reason.slice(0, 500))])).recordset[0]
+        if (!row) throw new Error('OCR page failure lost job ownership')
+        if (ocrRetryEnabled && row.try_id) {
+            await exec(transaction, `
+                UPDATE dbo.marking_ocr_tries
+                SET outcome = N'page_exhausted', finished_at = SYSUTCDATETIME()
+                WHERE try_id = @tryId AND outcome = N'processing'
+            `, [uuidParam('tryId', String(row.try_id))])
+        }
+    }),
+
     rejectInvalidFile: async (jobId, attemptId, reason) =>
         inTransaction(async transaction => {
             const row = (await exec(transaction, `
@@ -464,7 +594,7 @@ export const markingJobDb = {
 // The post-OCR queue has independent ownership and attempt accounting. SQL is
 // the durable handoff: a broker send can always be retried from marking_queued.
 export const modelMarkingJobDb = {
-    handoffOcr: async (job, attemptId, file, ocrText) =>
+    handoffOcr: async (job, attemptId, file, ocrText, requireCompletePages = false) =>
         inTransaction(async transaction => {
             const owned = (await exec(transaction, `
                 SELECT 1 AS owned FROM dbo.marking_jobs WITH (UPDLOCK, HOLDLOCK)
@@ -478,6 +608,20 @@ export const modelMarkingJobDb = {
                 intParam('teacherId', job.teacherId), intParam('lessonId', job.lessonId),
                 intParam('studentId', job.studentId)])).recordset[0]
             if (!owned) throw new Error('OCR attempt no longer owns student job')
+
+            if (requireCompletePages) {
+                const pages = (await exec(transaction, `
+                    SELECT page_index, status, ocr_text
+                    FROM dbo.marking_ocr_pages WITH (UPDLOCK, HOLDLOCK)
+                    WHERE job_id = @jobId ORDER BY page_index
+                `, [uuidParam('jobId', job.jobId)])).recordset
+                if (pages.length !== file.pageCount || pages.some((page, index) =>
+                    page.page_index !== index || page.status !== 'complete' || !page.ocr_text)) {
+                    throw new Error('Student OCR has an incomplete page')
+                }
+                const persistedText = pages.map(page => page.ocr_text).join('\n\n')
+                if (persistedText !== ocrText) throw new Error('Student OCR page order changed')
+            }
 
             const storedFile = (await exec(transaction, `
                 INSERT INTO dbo.student_files (student_id, lesson_id, file_name, mime_type)

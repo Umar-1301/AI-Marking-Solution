@@ -461,18 +461,27 @@ The worker's second receiver reads the stored text and calls
 `/mark-with-ocr-text`. It saves the result and sets `complete` in one SQL
 transaction. A worker recovery scan repairs an unsent handoff or expired
 marking attempt. Marking has three total SQL attempts; the third failure is
-dead-lettered. The original single-file `/mark-with-scheme-text` path remains
-unchanged when `MARKING_OCR_BATCH_SIZE=1`.
+dead-lettered. The page-aware OCR path is also used when
+`MARKING_OCR_BATCH_SIZE=1`.
+
+Apply `backend/db/migrations/20261116-student-page-ocr-retry.sql` before
+deploying the updated worker. Locally, run
+`npm run db:migrate:student-page-ocr-retry` from `backend/`. Each original
+student page keeps its index, OCR text, and a maximum of three OCR attempts
+in `marking_ocr_pages`. Empty or page-specific failures retry as individual
+pages. Marking starts only after every page has text; after three unsuccessful
+tries the student's job fails with the affected page number. This uses the
+existing student marking queue and post-OCR marking queue.
 The post-OCR SQL limit is ten active marking attempts per teacher, while the
 receiver can hold more messages so two teachers can use their own slots.
 
 Set `STUDENT_OCR_RETRY_ENABLED=true` on both backend and worker after applying
 the OCR retry schema (`try_id`, `ocr_retry_pending`, `ocr_try_count`, and
-`marking_ocr_tries`). This activates the separate `student-ocr-retry` queue
-for empty OCR results in both local and Azure environments. The setting is
-independent of SQL and Service Bus credentials; Azure continues to use each
-service's managed identity. A page-mapping error that returns no verified
-per-page results still fails the entire OCR batch.
+`marking_ocr_tries`) for older queued OCR retries. New page-level retries
+run inside the worker and persist each result in `marking_ocr_pages`; they do
+not require another Service Bus queue. Azure continues to use each service's
+managed identity. A request-wide page-mapping error is retried without
+accepting unverified text from that OCR request.
 
 Locally, apply `npm run db:migrate:post-ocr-marking` from `backend/` and reload
 the Service Bus emulator to load `backend/servicebus/config.json`. Reloading

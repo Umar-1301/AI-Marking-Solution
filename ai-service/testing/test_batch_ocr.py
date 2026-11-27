@@ -128,6 +128,44 @@ class BatchOcrTest(unittest.TestCase):
         self.assertEqual(extract.call_args.args[1], 2)
 
     @patch.object(ocr, "save_raw_student_ocr_response")
+    def test_pdf_batch_reports_specific_empty_and_failed_pages(self, _capture):
+        combined = ocr.build_student_pdf_batch(self.images[:3])
+        def extracted(pdf, filename, deadline, schema, monitor):
+            return {
+                "handwritten_work_page_0": "first",
+                "handwritten_work_page_0_citations": ["/page/0/Text/0"],
+                "handwritten_work_page_1": "  ",
+                "handwritten_work_page_2": "third",
+                "handwritten_work_page_2_citations": ["/page/1/Text/0"],
+            }, {"page_count": 3, "metadata": {"failed_pages": []}}
+        with patch.object(ocr, "_extract_student_ocr_result", extracted):
+            texts = ocr.extract_student_ocr_pdf(combined, 3, 999999999, None, True)
+        self.assertEqual(texts, ["first", None, {"error": "OCR page citation did not match"}])
+
+    def test_pdf_batch_endpoint_returns_failed_page_key(self):
+        combined = ocr.build_student_pdf_batch(self.images[:2])
+        with patch.object(main, "extract_student_ocr_pdf",
+                          return_value=["first", {"error": "OCR did not return page text"}]):
+            response = TestClient(main.app).post(
+                "/student-ocr-pdf-batch",
+                data={"page_keys": ["job:page:0", "job:page:1"]},
+                files={"batch_pdf": ("student-batch.pdf", combined, "application/pdf")},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["failed_pages"], [
+            {"slot_key": "job:page:1", "error": "OCR did not return page text"}
+        ])
+
+    @patch.object(ocr, "save_raw_student_ocr_response")
+    def test_provider_failed_pages_without_verified_keys_fail_the_chunk(self, _capture):
+        combined = ocr.build_student_pdf_batch(self.images[:2])
+        with patch.object(ocr, "_extract_student_ocr_result", return_value=(
+            {}, {"page_count": 2, "metadata": {"failed_pages": [{"page": 1}]}}
+        )):
+            with self.assertRaisesRegex(ValueError, "did not process every batch page"):
+                ocr.extract_student_ocr_pdf(combined, 2, 999999999, None, True)
+
+    @patch.object(ocr, "save_raw_student_ocr_response")
     def test_combined_pdf_ocr_checks_each_page_citation(self, _capture):
         combined = ocr.build_student_pdf_batch(self.images[:2])
 

@@ -18,9 +18,8 @@ const blobServiceClient = connectionString
 
 const containerClient = blobServiceClient.getContainerClient(CONTAINER_NAME)
 
-// The backend has already authorised these identifiers. With the deliberately
-// small three-ID queue message, the worker locates the newest uploaded Blob
-// under the same path convention used by the backend.
+// Legacy jobs submitted before saved upload receipts use the newest Blob.
+// New jobs read the exact confirmed blob name from lesson_uploads instead.
 export async function findStudentUpload(teacherId, lessonId, studentId) {
     const prefix = `${teacherId}/${lessonId}/${studentId}/`
     let latestBlob = null

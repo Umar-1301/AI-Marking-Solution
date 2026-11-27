@@ -14,7 +14,8 @@ export default defineConfig(({ mode }) => {
         "script-src 'self' 'unsafe-inline'",
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",
-        "img-src 'self' data:",
+        "img-src 'self' data: blob:",
+        "media-src 'self' blob: mediastream:",
         // Azurite's exact origin only — matches AZURE_STORAGE_CONNECTION_STRING's
         // BlobEndpoint in backend/.env, for the direct-to-blob student work
         // upload (see StudentMarking.jsx / blobService.js). Never widen this
@@ -34,7 +35,8 @@ export default defineConfig(({ mode }) => {
         "script-src 'self'",
         "style-src 'self' https://fonts.googleapis.com",
         "font-src 'self' https://fonts.gstatic.com",
-        "img-src 'self' data:",
+        "img-src 'self' data: blob:",
+        "media-src 'self' blob: mediastream:",
         `connect-src 'self' ${blobOrigin}`,
         "base-uri 'self'",
         "form-action 'self'",

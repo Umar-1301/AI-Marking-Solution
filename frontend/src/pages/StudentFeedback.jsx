@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useParams, useNavigate, Link } from 'react-router-dom'
+import { useParams, useNavigate, Link, Navigate } from 'react-router-dom'
 import { getLesson, getLessonScheme, getStudents, getMarkingResults } from '../services/api'
 import ResultCard from '../components/ResultCard'
 import AnnotatedEssay from '../components/AnnotatedEssay'
@@ -7,10 +7,13 @@ import AggregationEvidenceEssay from '../components/AggregationEvidenceEssay'
 import WrongQuestionWarning from '../components/WrongQuestionWarning'
 import { feedbackResult } from '../utils/feedbackResult'
 import { couldBeText } from '../utils/reviewText'
+import { reviewPath } from '../utils/sessionRoutes'
 
-function StudentFeedback() {
+function StudentFeedback({ fromSessions = false }) {
   const { lessonId } = useParams()
   const navigate      = useNavigate()
+  const missingLessonPath = fromSessions ? '/marking-sessions' : '/'
+  const backPath = fromSessions ? '/marking-sessions' : `/student-marking/${lessonId}`
 
   const [lesson,   setLesson]   = useState(null)
   const [students, setStudents] = useState([])
@@ -28,7 +31,7 @@ function StudentFeedback() {
   // Same direct-visit/refresh pattern as StudentMarking: re-derive everything
   // from lessonId alone rather than trusting router state.
   useEffect(() => {
-    if (!lessonId) { navigate('/', { replace: true }); return }
+    if (!lessonId) return
 
     getLesson(lessonId)
       .then(l => {
@@ -59,12 +62,9 @@ function StudentFeedback() {
       })
       .catch(err => setResultsError(err.message))
       .finally(() => setResultsLoading(false))
-  }, [lessonId, navigate])
+  }, [lessonId])
 
-  if (notFound) {
-    navigate('/', { replace: true })
-    return null
-  }
+  if (!lessonId || notFound) return <Navigate to={missingLessonPath} replace />
 
   const nameFor = (studentId) =>
     students.find(s => s.id === studentId)?.student_name ?? `Student #${studentId}`
@@ -76,7 +76,7 @@ function StudentFeedback() {
   const checkCount = reviewAvailable ? checks?.count ?? 0 : 0
 
   const needsCheckTag = (studentId) => needsCheck(studentId)
-    ? <Link className="needs-check-tag" to={`/review/${lessonId}/${studentId}`}>Needs your check</Link>
+    ? <Link className="needs-check-tag" to={reviewPath(lessonId, fromSessions, studentId)}>Needs your check</Link>
     : null
 
   const toggleEssayExpanded = (studentId) =>
@@ -85,7 +85,7 @@ function StudentFeedback() {
   return (
     <div className="page">
       <div className="marking-header">
-        <button className="back-btn" onClick={() => navigate(`/student-marking/${lessonId}`)}>
+        <button className="back-btn" onClick={() => navigate(backPath)}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
             <polyline points="15 18 9 12 15 6" />
           </svg>
@@ -97,7 +97,7 @@ function StudentFeedback() {
         </div>
 
         {reviewAvailable && (
-          <Link className="review-entry-btn" to={`/review/${lessonId}`}>Review marks</Link>
+          <Link className="review-entry-btn" to={reviewPath(lessonId, fromSessions)}>Review marks</Link>
         )}
       </div>
 
@@ -116,7 +116,7 @@ function StudentFeedback() {
                 <strong>{checkCount} {checkCount === 1 ? 'essay needs' : 'essays need'} your check</strong>
                 <span>Borderline marks, blind checks and essays that may answer a different question.</span>
               </p>
-              <Link className="review-entry-btn" to={`/review/${lessonId}`}>Review marks</Link>
+              <Link className="review-entry-btn" to={reviewPath(lessonId, fromSessions)}>Review marks</Link>
             </div>
           )}
           {/* Blind checks: their feedback is held back until the teacher has
@@ -126,7 +126,7 @@ function StudentFeedback() {
               <span className="result-student-name">{nameFor(studentId)}</span>
               {wrongQuestionNote(studentId) !== undefined && <WrongQuestionWarning reason={wrongQuestionNote(studentId)} />}
               <p className="feedback-notice">
-                <Link to={`/review/${lessonId}/${studentId}`}>Review this essay to see its feedback</Link>
+                <Link to={reviewPath(lessonId, fromSessions, studentId)}>Review this essay to see its feedback</Link>
               </p>
             </div>
           ))}

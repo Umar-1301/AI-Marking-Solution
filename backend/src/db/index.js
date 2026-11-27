@@ -144,18 +144,52 @@ export const teacherDb = {
 
 // Lessons are always joined through their class so teacher ownership remains
 // part of the database predicate, not a frontend assumption.
-const SQL_LIST_LESSONS = `
-    SELECT l.id, l.lesson_title, l.class_id, l.created_at, c.class_name
+const SQL_LESSON_SESSION_SELECT = `
+    SELECT l.id, l.lesson_title, l.class_id, l.created_at, c.class_name,
+           l.session_submitted_at,
+           CASE WHEN EXISTS (
+             SELECT 1 FROM dbo.teacher_ocr AS t
+             WHERE t.lesson_id = l.id AND NULLIF(LTRIM(RTRIM(t.confirmed_question_text)), N'') IS NOT NULL
+           ) THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END AS question_confirmed,
+           COALESCE(uploads.upload_count, 0) AS upload_count,
+           COALESCE(jobs.job_count, 0) AS submitted_count,
+           COALESCE(jobs.complete_count, 0) AS complete_count,
+           CASE
+             WHEN l.session_submitted_at IS NULL THEN N'upload_needed'
+             WHEN COALESCE(jobs.failed_count, 0) > 0 THEN N'needs_attention'
+             WHEN COALESCE(jobs.active_count, 0) > 0 THEN N'processing'
+             WHEN COALESCE(jobs.job_count, 0) > 0 OR EXISTS (
+                 SELECT 1 FROM dbo.marking_results AS r WHERE r.lesson_id = l.id
+             ) THEN N'feedback_ready'
+             ELSE N'processing'
+           END AS session_status
     FROM dbo.lessons AS l
     JOIN dbo.classes AS c ON l.class_id = c.id
+    OUTER APPLY (
+        SELECT COUNT(*) AS upload_count FROM dbo.lesson_uploads AS u WHERE u.lesson_id = l.id
+    ) AS uploads
+    OUTER APPLY (
+        SELECT COUNT(*) AS job_count,
+               SUM(CASE WHEN latest.status = N'complete' THEN 1 ELSE 0 END) AS complete_count,
+               SUM(CASE WHEN latest.status = N'failed' THEN 1 ELSE 0 END) AS failed_count,
+               SUM(CASE WHEN latest.status NOT IN (N'complete', N'failed') THEN 1 ELSE 0 END) AS active_count
+        FROM (
+            SELECT j.status, ROW_NUMBER() OVER (
+                PARTITION BY j.student_id ORDER BY j.queued_at DESC, j.job_id DESC
+            ) AS rn
+            FROM dbo.marking_jobs AS j WHERE j.lesson_id = l.id
+        ) AS latest WHERE latest.rn = 1
+    ) AS jobs
+`
+
+const SQL_LIST_LESSONS = `
+    ${SQL_LESSON_SESSION_SELECT}
     WHERE c.teacher_id = @teacherId
     ORDER BY l.created_at DESC
 `
 
 const SQL_FIND_LESSON = `
-    SELECT l.id, l.lesson_title, l.class_id, c.class_name
-    FROM dbo.lessons AS l
-    JOIN dbo.classes AS c ON l.class_id = c.id
+    ${SQL_LESSON_SESSION_SELECT}
     WHERE l.id = @lessonId AND c.teacher_id = @teacherId
 `
 
@@ -207,6 +241,52 @@ export const lessonDb = {
             intParam('classId', classId),
             intParam('teacherId', teacherId),
         ])).recordset[0],
+
+    // Lock the lesson while accepting a submission. A repeated request can
+    // return its existing jobs, while a failed student's job can be retried.
+    submitUploads: async (lessonId, teacherId, studentIds) => inTransaction(async transaction => {
+        const lesson = (await exec(transaction, `
+            SELECT l.session_submitted_at
+            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset[0]
+        if (!lesson) throw Object.assign(new Error('Session not found'), { status: 404 })
+
+        const selected = (await exec(transaction, `
+            WITH latest AS (
+                SELECT j.student_id, j.status,
+                       CONVERT(NVARCHAR(36), j.job_id) AS job_id,
+                       ROW_NUMBER() OVER (PARTITION BY j.student_id ORDER BY j.queued_at DESC, j.job_id DESC) AS rn
+                FROM dbo.marking_jobs AS j WHERE j.lesson_id = @lessonId
+            )
+            SELECT ids.student_id, u.blob_name, latest.status, latest.job_id
+            FROM OPENJSON(@studentIds) WITH (student_id INT '$') AS ids
+            LEFT JOIN dbo.students AS s ON s.id = ids.student_id
+            LEFT JOIN dbo.lessons AS l ON l.id = @lessonId AND l.class_id = s.class_id
+            LEFT JOIN dbo.lesson_uploads AS u ON u.lesson_id = l.id AND u.student_id = ids.student_id
+            LEFT JOIN latest ON latest.student_id = ids.student_id AND latest.rn = 1
+        `, [intParam('lessonId', lessonId), textParam('studentIds', 4000, JSON.stringify(studentIds))])).recordset
+        const missing = selected.find(row => !row.blob_name)
+        if (missing) throw Object.assign(new Error(`Student ${missing.student_id} has no saved upload`),
+            { status: 400, studentId: missing.student_id })
+
+        if (lesson.session_submitted_at) {
+            if (selected.every(row => row.job_id && row.status !== 'failed')) {
+                return { jobs: selected.map(row => ({ job_id: row.job_id, student_id: row.student_id })), created: false }
+            }
+            if (selected.some(row => row.status !== 'failed')) {
+                throw Object.assign(new Error('Only failed student work can be resubmitted'), { status: 409 })
+            }
+        } else {
+            await exec(transaction, `
+                UPDATE dbo.lessons SET session_submitted_at = SYSUTCDATETIME()
+                WHERE id = @lessonId AND session_submitted_at IS NULL
+            `, [intParam('lessonId', lessonId)])
+        }
+        const jobs = await markingJobDb.createQueuedBulk(teacherId, lessonId, studentIds, transaction)
+        return { jobs, created: true }
+    }),
 
     getOcrText: async (lessonId, teacherId, e = pool) =>
         (await exec(e, SQL_LESSON_OCR_TEXT, [
@@ -323,6 +403,103 @@ export const lessonDb = {
         }
         return executor ? work(executor) : inTransaction(work)
     },
+}
+
+export const lessonUploadDb = {
+    listForLesson: async (lessonId, teacherId, e = pool) =>
+        (await exec(e, `
+            SELECT u.student_id, u.file_name, u.page_count, u.uploaded_at
+            FROM dbo.lesson_uploads AS u
+            JOIN dbo.lessons AS l ON l.id = u.lesson_id
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE u.lesson_id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset,
+
+    save: async (lessonId, studentId, teacherId, upload) => inTransaction(async transaction => {
+        const row = (await exec(transaction, `
+            SELECT l.session_submitted_at, s.id AS student_id,
+                   (SELECT TOP (1) j.status FROM dbo.marking_jobs AS j
+                    WHERE j.lesson_id = l.id AND j.student_id = @studentId
+                    ORDER BY j.queued_at DESC, j.job_id DESC) AS latest_status
+            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            LEFT JOIN dbo.students AS s ON s.class_id = l.class_id AND s.id = @studentId
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            intParam('teacherId', teacherId)])).recordset[0]
+        if (!row || !row.student_id) throw Object.assign(new Error('Student not found in this session'), { status: 404 })
+        if (row.session_submitted_at && row.latest_status !== 'failed') {
+            throw Object.assign(new Error('This session has already been submitted'), { status: 409 })
+        }
+        const previous = (await exec(transaction, `
+            SELECT blob_name FROM dbo.lesson_uploads WITH (UPDLOCK, HOLDLOCK)
+            WHERE lesson_id = @lessonId AND student_id = @studentId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])).recordset[0]
+        await exec(transaction, `
+            UPDATE dbo.lesson_uploads
+            SET blob_name = @blobName, file_name = @fileName,
+                mime_type = @mimeType, size_bytes = @sizeBytes,
+                page_count = @pageCount, uploaded_at = SYSUTCDATETIME()
+            WHERE lesson_id = @lessonId AND student_id = @studentId;
+            IF @@ROWCOUNT = 0
+                INSERT INTO dbo.lesson_uploads
+                    (lesson_id, student_id, blob_name, file_name, mime_type, size_bytes, page_count)
+                VALUES (@lessonId, @studentId, @blobName, @fileName, @mimeType, @sizeBytes, @pageCount);
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            textParam('blobName', 300, upload.blobName),
+            textParam('fileName', 255, upload.fileName),
+            textParam('mimeType', 100, upload.mimeType),
+            intParam('sizeBytes', upload.sizeBytes), intParam('pageCount', upload.pageCount)])
+        return previous?.blob_name ?? null
+    }),
+
+    // The phone camera reopens a student's saved pages. Ownership is the
+    // lesson → class → teacher join, and the student must belong to the
+    // lesson's class; the blob name only ever comes from this row.
+    findForStudent: async (lessonId, studentId, teacherId, e = pool) =>
+        (await exec(e, `
+            SELECT u.blob_name, u.mime_type, u.size_bytes
+            FROM dbo.lesson_uploads AS u
+            JOIN dbo.lessons AS l ON l.id = u.lesson_id
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            JOIN dbo.students AS s ON s.id = u.student_id AND s.class_id = l.class_id
+            WHERE u.lesson_id = @lessonId AND u.student_id = @studentId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            intParam('teacherId', teacherId)])).recordset[0],
+
+    // Removes a student's saved work when the teacher deletes every page in
+    // the camera and submits. Same ownership and submitted-session rules as
+    // save(). The Blob is deleted while the lesson row is locked, before the
+    // receipt is removed. If Blob Storage rejects deletion, the transaction
+    // rolls back so the receipt remains available for a retry.
+    remove: async (lessonId, studentId, teacherId, deleteBlob) => inTransaction(async transaction => {
+        const row = (await exec(transaction, `
+            SELECT l.session_submitted_at, s.id AS student_id,
+                   (SELECT TOP (1) j.status FROM dbo.marking_jobs AS j
+                    WHERE j.lesson_id = l.id AND j.student_id = @studentId
+                    ORDER BY j.queued_at DESC, j.job_id DESC) AS latest_status
+            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            LEFT JOIN dbo.students AS s ON s.class_id = l.class_id AND s.id = @studentId
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            intParam('teacherId', teacherId)])).recordset[0]
+        if (!row || !row.student_id) throw Object.assign(new Error('Student not found in this session'), { status: 404 })
+        if (row.session_submitted_at && row.latest_status !== 'failed') {
+            throw Object.assign(new Error('This session has already been submitted'), { status: 409 })
+        }
+        const upload = (await exec(transaction, `
+            SELECT blob_name FROM dbo.lesson_uploads WITH (UPDLOCK, HOLDLOCK)
+            WHERE lesson_id = @lessonId AND student_id = @studentId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])).recordset[0]
+        if (!upload) return false
+        await deleteBlob(upload.blob_name)
+        const result = await exec(transaction, `
+            DELETE FROM dbo.lesson_uploads
+            WHERE lesson_id = @lessonId AND student_id = @studentId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])
+        return result.rowsAffected[0] > 0
+    }),
 }
 
 // Least-privilege application accessor for a student's marked work.
@@ -474,8 +651,8 @@ export const markingDb = {
 export const markingJobDb = {
     // One statement makes every selected student visible to batch planning at
     // the same time. Recovery can publish rows if the HTTP publisher stops.
-    createQueuedBulk: async (teacherId, lessonId, studentIds) =>
-        (await exec(pool, `
+    createQueuedBulk: async (teacherId, lessonId, studentIds, e = pool) =>
+        (await exec(e, `
             INSERT INTO dbo.marking_jobs
                 (teacher_id, lesson_id, student_id, status, recovery_due_at)
             OUTPUT CONVERT(NVARCHAR(36), INSERTED.job_id) AS job_id,

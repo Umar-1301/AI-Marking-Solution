@@ -12,6 +12,8 @@
     "db:migrate:student-ocr-retry-local": "node --env-file=.env db/apply-student-ocr-retry-local.mjs",
     "db:migrate:post-ocr-marking": "node --env-file=.env db/apply-post-ocr-marking-migration.mjs",
     "db:migrate:specialist-review": "node --env-file=.env db/apply-specialist-review-migration.mjs",
+    "db:migrate:session-handoff": "node --env-file=.env db/apply-session-handoff-migration.mjs",
+    "db:migrate:student-page-ocr-retry": "node --env-file=.env db/apply-student-page-ocr-retry-migration.mjs",
     "blob:init": "node --env-file=.env blob/init-container.mjs"
   },
   "keywords": [],

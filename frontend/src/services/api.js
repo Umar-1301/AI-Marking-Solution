@@ -24,6 +24,13 @@ export async function getLessons() {
     return data
 }
 
+export async function getLessonUploads(lessonId) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/uploads`, { credentials: 'include' })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || 'Failed to load saved uploads')
+    return data
+}
+
 export async function getLesson(lessonId) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}`, { credentials: 'include' })
     const data = await response.json()
@@ -239,8 +246,8 @@ export async function saveReview(lessonId, studentId, body) {
     }, 'Failed to save review')
 }
 
-// Requests a short-lived, write-only SAS URL scoped to one student's blob
-// path — the file itself is never sent to our backend, only its name.
+// Requests a short-lived, write-only SAS URL and unique upload ID scoped to
+// one student's blob path. The file bytes go directly to Blob Storage.
 export async function getUploadUrl(lessonId, studentId, fileName) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}/students/${studentId}/upload-url`, {
         method: 'POST',
@@ -250,7 +257,45 @@ export async function getUploadUrl(lessonId, studentId, fileName) {
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || 'Failed to get upload URL')
-    return data.uploadUrl
+    return data
+}
+
+export async function confirmStudentUpload(lessonId, studentId, uploadId, fileName, pageCount) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/students/${studentId}/upload-complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ uploadId, fileName, pageCount }),
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || 'Failed to save uploaded work')
+    return data
+}
+
+// The student's saved work (one PDF, or a single photo for older uploads) for
+// the phone camera to reopen. Resolves to null when nothing is saved.
+export async function getStudentUpload(lessonId, studentId) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/students/${studentId}/upload`, {
+        credentials: 'include',
+    })
+    if (response.status === 404) return null
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.error || 'Could not load saved work')
+    }
+    return response.blob()
+}
+
+// Removes a student's saved work after every page was deleted in the camera.
+// A 404 means there is nothing saved, which is the outcome the caller wants.
+export async function deleteStudentUpload(lessonId, studentId) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/students/${studentId}/upload`, {
+        method: 'DELETE',
+        credentials: 'include',
+    })
+    if (response.ok || response.status === 404) return
+    const data = await response.json().catch(() => ({}))
+    throw new Error(data.error || 'Could not delete saved work')
 }
 
 // PUTs straight to blob storage using the SAS URL above — bypasses our own

@@ -1,16 +1,24 @@
 import { useState, useEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { useParams, useNavigate } from 'react-router-dom'
 import {
   getLesson,
   getStudents,
   getLessonScheme,
+  getLessonUploads,
   getResultPresence,
   getMarkingJobStatuses,
   getUploadUrl,
+  confirmStudentUpload,
   getReviewSummary,
   uploadToBlob,
   markStudentsWork,
+  getStudentUpload,
+  deleteStudentUpload,
 } from '../services/api'
+import { prepareCameraUpload, prepareStudentUpload, readSavedWork, sourceForAddedPage } from '../utils/studentPhotoPdf'
+import MobileCamera from '../components/MobileCamera'
+import useCompactView from '../hooks/useCompactView'
 
 const CIRCUMFERENCE = 2 * Math.PI * 26
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'processing', 'marking_queued', 'marking'])
@@ -83,6 +91,141 @@ function ProgressRing({ marked, total }) {
   )
 }
 
+function SavedWorkThumbnails({ lessonId, studentId, pageCount, studentName, onAddPage, onDeletePage, onReplacePage }) {
+  const rootRef = useRef(null)
+  const fileInputRef = useRef(null)
+  const operationRef = useRef(false)
+  const pickerActionRef = useRef(null)
+  const [pages, setPages] = useState(null)
+  const [selectedPage, setSelectedPage] = useState(null)
+  const [working, setWorking] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    const load = async () => {
+      try {
+        const blob = await getStudentUpload(lessonId, studentId)
+        const savedPages = blob ? await readSavedWork(blob) : []
+        if (active) setPages(savedPages)
+      } catch {
+        if (active) setPages([])
+      }
+    }
+    const node = rootRef.current
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      load()
+      return () => { active = false }
+    }
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect()
+        load()
+      }
+    })
+    observer.observe(node)
+    return () => {
+      active = false
+      observer.disconnect()
+    }
+  }, [lessonId, studentId])
+
+  useEffect(() => {
+    if (selectedPage === null) return undefined
+    const onKeyDown = event => {
+      if (event.key === 'Escape') setSelectedPage(null)
+      if (event.key === 'ArrowLeft') setSelectedPage(index => Math.max(0, index - 1))
+      if (event.key === 'ArrowRight') setSelectedPage(index => Math.min((pages?.length ?? 1) - 1, index + 1))
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [selectedPage, pages])
+
+  const count = pages?.length || pageCount || 1
+  const preview = selectedPage === null ? null : pages?.[selectedPage]?.preview
+
+  const runOperation = async action => {
+    if (operationRef.current || !pages?.length) return
+    operationRef.current = true
+    setWorking(true)
+    try {
+      await action()
+    } finally {
+      operationRef.current = false
+      setWorking(false)
+    }
+  }
+
+  const openPagePicker = (action, index = null) => {
+    pickerActionRef.current = { action, index }
+    fileInputRef.current.value = ''
+    fileInputRef.current.click()
+  }
+
+  const handlePageFileSelected = event => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    const selection = pickerActionRef.current
+    pickerActionRef.current = null
+    if (!file || !selection) return
+    if (selection.action === 'replace') {
+      setSelectedPage(null)
+      void runOperation(() => onReplacePage(pages, selection.index, file))
+    } else {
+      void runOperation(() => onAddPage(pages, file))
+    }
+  }
+
+  return (
+    <>
+      <div ref={rootRef} className="student-upload-thumbnails" aria-label={`${studentName} saved pages`}>
+        {Array.from({ length: count }, (_, index) => {
+          const image = pages?.[index]?.thumb
+          return (
+            <div key={index} className={`student-upload-thumbnail${pages === null ? ' is-loading' : ''}`}>
+              {pages?.length > 0 ? (
+                <button type="button" className="student-upload-thumbnail-preview" onClick={() => setSelectedPage(index)} disabled={working} aria-label={`Preview page ${index + 1} for ${studentName}`}>
+                  {image ? <><img src={image} alt="" /><span>{index + 1}</span></> : <span className="student-upload-thumbnail-empty"><strong>PDF</strong><small>{index + 1}</small></span>}
+                </button>
+              ) : (
+                <span className="student-upload-thumbnail-empty" aria-label={`Loading page ${index + 1} preview`} />
+              )}
+              {pages?.length > 0 && (
+                <button type="button" className="student-upload-thumbnail-delete" onClick={() => void runOperation(() => onDeletePage(pages, index))} disabled={working} aria-label={`Delete page ${index + 1} for ${studentName}`} title="Delete page">×</button>
+              )}
+            </div>
+          )
+        })}
+        <button type="button" className="student-upload-add-page" onClick={() => openPagePicker('add')} disabled={working || !pages?.length || count >= 5} aria-label={`Add a page for ${studentName}`} title={count >= 5 ? 'Maximum 5 pages per student' : 'Add a page'}>+</button>
+        <input ref={fileInputRef} type="file" accept="image/*,.heic,.heif,.pdf" style={{ display: 'none' }} onChange={handlePageFileSelected} />
+      </div>
+      {selectedPage !== null && createPortal(
+        <div className="student-upload-preview-backdrop" onClick={() => setSelectedPage(null)}>
+          <div className="student-upload-preview" role="dialog" aria-modal="true" aria-label={`${studentName} page ${selectedPage + 1}`} onClick={event => event.stopPropagation()}>
+            <div className="student-upload-preview-header"><strong>{studentName}</strong><span>Page {selectedPage + 1} of {pages.length}</span></div>
+            <button type="button" className="student-upload-preview-close" onClick={() => setSelectedPage(null)} aria-label="Close preview" autoFocus>×</button>
+            <div className="student-upload-preview-stage">
+              <button type="button" className="student-upload-preview-arrow" onClick={() => setSelectedPage(index => index - 1)} disabled={selectedPage === 0} aria-label="Previous page for this student">‹</button>
+              {preview ? <img src={preview} alt={`${studentName} page ${selectedPage + 1}`} /> : <p className="student-upload-preview-unavailable">A preview of this PDF page is unavailable.</p>}
+              <button type="button" className="student-upload-preview-arrow" onClick={() => setSelectedPage(index => index + 1)} disabled={selectedPage >= pages.length - 1} aria-label="Next page for this student">›</button>
+            </div>
+            <div className="student-upload-preview-actions">
+              <button type="button" onClick={() => openPagePicker('replace', selectedPage)} disabled={working}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M5.5 9A7 7 0 0 1 18 7l2 5M4 12l2 5a7 7 0 0 0 12.5-2"/></svg>
+                Replace
+              </button>
+              <button type="button" className="is-danger" onClick={() => { const index = selectedPage; setSelectedPage(null); void runOperation(() => onDeletePage(pages, index)) }} disabled={working}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body,
+      )}
+    </>
+  )
+}
+
 function StudentMarking() {
   const { lessonId } = useParams()
   const navigate = useNavigate()
@@ -114,9 +257,17 @@ function StudentMarking() {
   // failed      — the backend could not queue the request
   const [markStates, setMarkStates] = useState({})
   const [isMarkingRun, setIsMarkingRun] = useState(false)
+  const [draftFiles, setDraftFiles] = useState({})
+  const [uploadLoadError, setUploadLoadError] = useState(null)
+  const [mobileSubmitted, setMobileSubmitted] = useState(false)
+  const [confirmingSubmit, setConfirmingSubmit] = useState(false)
+  const isCompact = useCompactView()
+  const [cameraOpen, setCameraOpen] = useState(false)
+  const [cameraStudentIndex, setCameraStudentIndex] = useState(0)
 
   const fileInputRef = useRef(null)
   const pendingStudent = useRef(null)
+  const savingStudents = useRef(new Set())
 
   useEffect(() => {
     if (!lessonId) {
@@ -126,16 +277,24 @@ function StudentMarking() {
 
     getLesson(lessonId)
       .then(currentLesson => {
+        if (!isCompact && currentLesson.session_status === 'feedback_ready') {
+          navigate(`/marking-sessions/${lessonId}`, { replace: true })
+          return null
+        }
+        if (!currentLesson.question_confirmed && !currentLesson.session_submitted_at) {
+          navigate(`/select-question/${lessonId}`, { replace: true })
+          return null
+        }
         setLesson(currentLesson)
         return getStudents(currentLesson.class_id)
       })
-      .then(setStudents)
+      .then(loadedStudents => { if (loadedStudents) setStudents(loadedStudents) })
       .catch(() => setNotFound(true))
 
     getLessonScheme(lessonId)
       .then(setSchemeData)
       .catch(err => setSchemeError(err.message))
-  }, [lessonId, navigate])
+  }, [lessonId, navigate, isCompact])
 
   // Restore completed results through the existing presence check and restore
   // any persisted asynchronous job state through the new job table. An active
@@ -154,21 +313,26 @@ function StudentMarking() {
     Promise.all([
       presenceChecks,
       getMarkingJobStatuses(lessonId).catch(() => []),
-    ]).then(([checks, jobs]) => {
+      getLessonUploads(lessonId),
+    ]).then(([checks, jobs, uploads]) => {
       if (cancelled) return
 
       setMarkStates(previous => {
-        const next = { ...previous }
+        const next = { ...mergeJobStatuses(previous, jobs) }
 
         for (const { studentId, present } of checks) {
           if (present && next[studentId] === undefined) {
             next[studentId] = { status: 'marked' }
           }
         }
-
-        return mergeJobStatuses(next, jobs)
+        for (const upload of uploads) {
+          if (next[upload.studentId] === undefined) {
+            next[upload.studentId] = { status: 'uploaded', pageCount: upload.pageCount }
+          }
+        }
+        return next
       })
-    })
+    }).catch(err => { if (!cancelled) setUploadLoadError(err.message) })
 
     return () => {
       cancelled = true
@@ -236,20 +400,54 @@ function StudentMarking() {
     .length
 
   const handleUploadClick = studentId => {
-    if (isMarkingRun || !fileInputRef.current) return
+    const input = fileInputRef.current
+    if (isMarkingRun || !input) return
 
     pendingStudent.current = studentId
-    fileInputRef.current.value = ''
-    fileInputRef.current.click()
+    input.value = ''
+    input.click()
   }
 
-  const handleFileSelected = async event => {
-    const file = event.target.files?.[0]
+  const handleFileSelected = event => {
+    const files = Array.from(event.target.files ?? [])
     const studentId = pendingStudent.current
 
     pendingStudent.current = null
 
-    if (!file || !studentId) return
+    if (!files.length || !studentId) return
+    const existing = draftFiles[studentId] ?? []
+    const combined = !isCompact || [...files, ...existing].some(file => file.type === 'application/pdf' || /\.pdf$/i.test(file.name))
+      ? files : [...existing, ...files]
+    if (files.length > 5 || combined.length > 5) {
+      setMarkStates(previous => ({
+        ...previous,
+        [studentId]: previous[studentId]?.status === 'uploaded'
+          ? { ...previous[studentId], error: 'Choose no more than 5 photos for one student.' }
+          : { status: 'uploadError', error: 'Choose no more than 5 photos for one student.' },
+      }))
+      return
+    }
+    if (!isCompact) {
+      void handleSaveUpload(studentId, files)
+      return
+    }
+    setDraftFiles(previous => ({ ...previous, [studentId]: combined }))
+    setMarkStates(previous => {
+      const state = previous[studentId]
+      if (!state?.error) return previous
+      if (state.status === 'uploadError') {
+        const next = { ...previous }
+        delete next[studentId]
+        return next
+      }
+      return { ...previous, [studentId]: { ...state, error: null } }
+    })
+  }
+
+  const handleSaveUpload = async (studentId, files = draftFiles[studentId] ?? []) => {
+    if (!files.length || savingStudents.current.has(studentId)) return false
+    savingStudents.current.add(studentId)
+    const priorState = markStates[studentId]
 
     setMarkStates(previous => ({
       ...previous,
@@ -257,33 +455,131 @@ function StudentMarking() {
     }))
 
     try {
-      const uploadUrl = await getUploadUrl(
-        lessonId,
-        studentId,
-        file.name
-      )
-
+      const { file, pageCount } = await prepareStudentUpload(files)
+      const { uploadUrl, uploadId } = await getUploadUrl(lessonId, studentId, file.name)
       await uploadToBlob(uploadUrl, file)
-
-      // A successful PUT means only that the Blob upload completed.
-      // No marking is triggered here.
+      await confirmStudentUpload(lessonId, studentId, uploadId, file.name, pageCount)
       setMarkStates(previous => ({
         ...previous,
-        [studentId]: { status: 'uploaded' },
+        [studentId]: { status: 'uploaded', pageCount },
       }))
+      setDraftFiles(previous => ({ ...previous, [studentId]: [] }))
+      return true
     } catch (err) {
       setMarkStates(previous => ({
         ...previous,
-        [studentId]: {
-          status: 'uploadError',
-          error: err.message,
-        },
+        [studentId]: priorState?.status === 'uploaded'
+          ? { ...priorState, error: `Replacement failed: ${err.message}` }
+          : { status: 'uploadError', error: err.message },
       }))
+      return false
+    } finally {
+      savingStudents.current.delete(studentId)
     }
   }
 
+  const handleUpdateSavedPages = async (studentId, sources) => {
+    if (isMarkingRun || savingStudents.current.has(studentId)) return false
+    savingStudents.current.add(studentId)
+    const priorState = markStates[studentId]
+    setMarkStates(previous => ({ ...previous, [studentId]: { status: 'uploading' } }))
+    try {
+      if (sources.length === 0) {
+        await deleteStudentUpload(lessonId, studentId)
+        setMarkStates(previous => {
+          const next = { ...previous }
+          delete next[studentId]
+          return next
+        })
+      } else {
+        const { file, pageCount } = await prepareCameraUpload(sources)
+        const { uploadUrl, uploadId } = await getUploadUrl(lessonId, studentId, file.name)
+        await uploadToBlob(uploadUrl, file)
+        await confirmStudentUpload(lessonId, studentId, uploadId, file.name, pageCount)
+        setMarkStates(previous => ({ ...previous, [studentId]: { status: 'uploaded', pageCount } }))
+      }
+      return true
+    } catch (err) {
+      setMarkStates(previous => ({
+        ...previous,
+        [studentId]: { ...priorState, error: `Could not update pages: ${err.message}` },
+      }))
+      return false
+    } finally {
+      savingStudents.current.delete(studentId)
+    }
+  }
+
+  const handleAddSavedPage = async (studentId, pages, file) => {
+    try {
+      if (pages.length >= 5) throw new Error('A student can have up to 5 pages.')
+      const source = await sourceForAddedPage(file)
+      return handleUpdateSavedPages(studentId, [...pages.map(page => page.source), source])
+    } catch (err) {
+      setMarkStates(previous => ({
+        ...previous,
+        [studentId]: { ...previous[studentId], error: err.message },
+      }))
+      return false
+    }
+  }
+
+  const handleDeleteSavedPage = (studentId, pages, index) =>
+    handleUpdateSavedPages(studentId, pages.filter((_, pageIndex) => pageIndex !== index).map(page => page.source))
+
+  const handleReplaceSavedPage = async (studentId, pages, index, file) => {
+    try {
+      const source = await sourceForAddedPage(file)
+      return handleUpdateSavedPages(studentId, pages.map((page, pageIndex) => pageIndex === index ? source : page.source))
+    } catch (err) {
+      setMarkStates(previous => ({
+        ...previous,
+        [studentId]: { ...previous[studentId], error: err.message },
+      }))
+      return false
+    }
+  }
+
+  const openCameraForStudent = studentId => {
+    const index = students.findIndex(student => student.id === studentId)
+    if (index < 0 || isMarkingRun) return
+    setCameraStudentIndex(index)
+    setCameraOpen(true)
+  }
+
+  // The camera reopens each student's saved work as separate pages.
+  const loadCameraWork = async studentId => {
+    const blob = await getStudentUpload(lessonId, studentId)
+    return blob ? readSavedWork(blob) : []
+  }
+
+  // Called by the camera's Submit for each student with changes, with their
+  // pages in order. No pages left means every saved page was deleted.
+  const saveCameraStudent = async (studentId, pages) => {
+    if (pages.length === 0) {
+      await deleteStudentUpload(lessonId, studentId)
+      setMarkStates(previous => {
+        const next = { ...previous }
+        delete next[studentId]
+        return next
+      })
+      return
+    }
+    const { file, pageCount } = await prepareCameraUpload(pages)
+    const { uploadUrl, uploadId } = await getUploadUrl(lessonId, studentId, file.name)
+    await uploadToBlob(uploadUrl, file)
+    await confirmStudentUpload(lessonId, studentId, uploadId, file.name, pageCount)
+    setMarkStates(previous => ({
+      ...previous,
+      [studentId]: { status: 'uploaded', pageCount },
+    }))
+  }
+
+  // Submit closes the camera after saving; × Exit closes it without saving.
+  const closeCamera = () => setCameraOpen(false)
+
   const handleSubmit = async () => {
-    if (isMarkingRun) return
+    if (isMarkingRun || uploadLoadError) return
 
     // Capture only students that are uploaded at the moment Submit is
     // clicked. Later uploads are not included in this marking run.
@@ -316,6 +612,8 @@ function StudentMarking() {
           studentId, { status: 'queued', jobId: jobs.get(studentId) },
         ])),
       }))
+      setLesson(previous => ({ ...previous, session_status: 'processing', session_submitted_at: new Date().toISOString() }))
+      if (isCompact) setMobileSubmitted(true)
     } catch (err) {
       const rejectedStudentId = Number(err.studentId)
       const missingUpload = err.status === 400 &&
@@ -342,12 +640,24 @@ function StudentMarking() {
     navigate(`/student-feedback/${lessonId}`)
   }
 
+  if (isCompact && (mobileSubmitted || ['processing', 'feedback_ready'].includes(lesson?.session_status))) {
+    return (
+      <main className="mobile-submit-success" role="status">
+        <span className="mobile-submit-success-icon" aria-hidden="true">✓</span>
+        <h1>Work submitted</h1>
+        <p>Your students’ work has been saved. Marking may take a little time. Open Sessions on your desktop to view feedback when it is ready.</p>
+        <button type="button" className="marking-submit-btn" onClick={() => navigate('/marking-sessions')}>Back to Sessions</button>
+      </main>
+    )
+  }
+
   return (
     <div className="page">
       <input
         ref={fileInputRef}
         type="file"
         accept="image/*,.heic,.heif,.pdf"
+        multiple
         style={{ display: 'none' }}
         onChange={handleFileSelected}
       />
@@ -355,7 +665,7 @@ function StudentMarking() {
       <div className="marking-header">
         <button
           className="back-btn"
-          onClick={() => navigate('/')}
+          onClick={() => navigate(isCompact ? '/marking-sessions' : '/')}
         >
           <svg
             viewBox="0 0 24 24"
@@ -381,6 +691,12 @@ function StudentMarking() {
           total={students.length}
         />
       </div>
+
+      {isCompact && students.length > 0 && (
+        <button type="button" className="mobile-camera-open" onClick={() => openCameraForStudent(students[cameraStudentIndex]?.id ?? students[0].id)} disabled={isMarkingRun}>
+          Open camera <span aria-hidden="true">→</span>
+        </button>
+      )}
 
       <div className="ms-ocr-box">
         <h3 className="ms-ocr-title">Mark Scheme</h3>
@@ -481,6 +797,7 @@ function StudentMarking() {
       </div>
 
       <div className="student-marking-list">
+        {uploadLoadError && <p className="ms-ocr-error" role="alert">Could not restore saved uploads: {uploadLoadError}</p>}
         <div className="student-marking-header-row">
           <span>Student</span>
           <span>Result</span>
@@ -507,29 +824,8 @@ function StudentMarking() {
                 <div className="student-mark-actions">
                   {status === 'uploading' ? (
                     <span className="student-marking-feedback-placeholder">
-                      Uploading…
+                      Saving upload…
                     </span>
-                  ) : status === 'uploaded' ? (
-                    <button
-                      className="student-marked-tick"
-                      disabled={isMarkingRun}
-                      onClick={() =>
-                        handleUploadClick(student.id)
-                      }
-                      aria-label="Uploaded — click to replace"
-                      title="Uploaded — not yet marked"
-                    >
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2.5"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <polyline points="20 6 9 17 4 12" />
-                      </svg>
-                    </button>
                   ) : status === 'queueing' ? (
                     <span className="student-marking-feedback-placeholder">
                       Queueing…
@@ -554,50 +850,28 @@ function StudentMarking() {
                     <span className="student-marking-feedback-placeholder">
                       Result ready
                     </span>
-                  ) : status === 'uploadError' ? (
-                    <div className="student-result-row">
-                      <span className="student-mark-error">
-                        {state.error || 'Upload failed'}
-                      </span>
-
-                      <button
-                        className="student-upload-btn"
-                        disabled={isMarkingRun}
-                        onClick={() =>
-                          handleUploadClick(student.id)
-                        }
-                      >
-                        Retry upload
-                      </button>
-                    </div>
-                  ) : status === 'failed' ? (
-                    <div className="student-result-row">
-                      <span
-                        className="student-mark-error"
-                      title={state.error || 'Queueing failed'}
-                      >
-                        Failed
-                      </span>
-
-                      <button
-                        className="student-upload-btn"
-                        type="button"
-                        disabled
-                        title="Retry queueing will be added in a later phase"
-                      >
-                        Retry
-                      </button>
-                    </div>
                   ) : (
-                    <button
-                      className="student-upload-btn"
-                      disabled={isMarkingRun}
-                      onClick={() =>
-                        handleUploadClick(student.id)
-                      }
-                    >
-                      Upload work
-                    </button>
+                    <div className="student-upload-controls">
+                      {status === 'uploaded' && (
+                        <div className="student-upload-saved-row">
+                          <span className="student-upload-saved">✓ Saved · {state.pageCount ?? 1} {state.pageCount === 1 ? 'page' : 'pages'}</span>
+                          {!isCompact && <SavedWorkThumbnails lessonId={lessonId} studentId={student.id} pageCount={state.pageCount} studentName={student.student_name} onAddPage={(pages, file) => handleAddSavedPage(student.id, pages, file)} onDeletePage={(pages, index) => handleDeleteSavedPage(student.id, pages, index)} onReplacePage={(pages, index, file) => handleReplaceSavedPage(student.id, pages, index, file)} />}
+                        </div>
+                      )}
+                      {(state?.error || status === 'failed') && <span className="student-mark-error">{state.error || 'This upload needs attention'}</span>}
+                      <div className="student-upload-buttons">
+                        {isCompact && <button className="student-upload-btn" type="button" disabled={isMarkingRun} onClick={() => openCameraForStudent(student.id)}>{status === 'uploaded' ? 'Edit photos' : 'Take photo'}</button>}
+                        <button className="student-upload-btn" type="button" disabled={isMarkingRun} onClick={() => handleUploadClick(student.id)}>{status === 'uploaded' ? 'Replace work' : 'Choose photos or PDF'}</button>
+                      </div>
+                      {isCompact && (draftFiles[student.id]?.length ?? 0) > 0 && (
+                        <div className="student-upload-draft">
+                          <span>{draftFiles[student.id].length} {draftFiles[student.id].length === 1 ? 'file' : 'photos'} selected</span>
+                          {status === 'uploaded' && <span>Saving will replace all saved pages.</span>}
+                          <button className="student-upload-btn" type="button" onClick={() => handleSaveUpload(student.id)}>Save upload</button>
+                          <button className="student-upload-clear" type="button" onClick={() => setDraftFiles(previous => ({ ...previous, [student.id]: [] }))}>Clear</button>
+                        </div>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>
@@ -608,11 +882,24 @@ function StudentMarking() {
 
       <button
         className="marking-submit-btn"
-        disabled={isMarkingRun || uploadedCount === 0}
-        onClick={handleSubmit}
+        disabled={isMarkingRun || uploadedCount === 0 || Boolean(uploadLoadError)}
+        onClick={() => {
+          if (!lesson?.session_submitted_at && uploadedCount < students.length) setConfirmingSubmit(true)
+          else handleSubmit()
+        }}
       >
-        {isMarkingRun ? 'Queueing…' : 'Submit'}
+        {isMarkingRun ? 'Submitting…' : `Submit ${uploadedCount} ${uploadedCount === 1 ? 'student' : 'students'}`}
       </button>
+
+      {confirmingSubmit && (
+        <div className="marking-submit-confirm" role="group" aria-label="Confirm student submission">
+          <p>You have saved work for {uploadedCount} of {students.length} students. Only those {uploadedCount} {uploadedCount === 1 ? 'student' : 'students'} will be marked in this session.</p>
+          <div>
+            <button type="button" className="student-upload-btn" onClick={() => setConfirmingSubmit(false)}>Keep uploading</button>
+            <button type="button" className="student-upload-btn" onClick={() => { setConfirmingSubmit(false); handleSubmit() }}>Submit now</button>
+          </div>
+        </div>
+      )}
 
       {!isMarkingRun && !hasActiveJobs && markedCount > 0 && checkCount > 0 && (
         <p className="marking-check-count" role="status">
@@ -621,12 +908,32 @@ function StudentMarking() {
       )}
       {!isMarkingRun && markedCount > 0 && (
         <button
-          className="marking-submit-btn"
+          className="marking-submit-btn marking-proceed-btn"
           type="button"
           onClick={handleProceed}
         >
           Proceed
         </button>
+      )}
+      {!isMarkingRun && markedCount > 0 && (
+        <p className="marking-desktop-results-note" role="status">
+          Results are available on desktop.
+        </p>
+      )}
+
+      {isCompact && cameraOpen && students.length > 0 && (
+        <MobileCamera
+          className={lesson?.class_name}
+          students={students}
+          studentIndex={cameraStudentIndex}
+          onStudentChange={setCameraStudentIndex}
+          markStates={markStates}
+          questions={schemeData?.selectedQuestion ? [schemeData.selectedQuestion] : []}
+          selectedQuestionId={schemeData?.selectedQuestion?.id}
+          loadSavedWork={loadCameraWork}
+          onSaveStudent={saveCameraStudent}
+          onClose={closeCamera}
+        />
       )}
     </div>
   )

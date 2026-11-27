@@ -1,7 +1,7 @@
 import { PDFDocument } from 'pdf-lib'
 
 export const MAX_STUDENT_FILE_BYTES = 5 * 1024 * 1024
-const MAX_PDF_PAGES = 30
+const MAX_PDF_PAGES = 5
 const ALLOWED_MIME = new Set([
     'image/jpeg', 'image/png', 'image/webp', 'image/heic',
     'image/heif', 'application/pdf',
@@ -44,7 +44,7 @@ export async function checkStudentFile(file) {
             const pdf = await PDFDocument.load(file.buffer)
             const count = pdf.getPageCount()
             if (count < 1 || count > MAX_PDF_PAGES) {
-                throw new StudentFileValidationError('Student PDF must contain 1 to 30 pages')
+                throw new StudentFileValidationError('Student PDF must contain 1 to 5 pages')
             }
             return { ...file, pageCount: count }
         } catch (err) {

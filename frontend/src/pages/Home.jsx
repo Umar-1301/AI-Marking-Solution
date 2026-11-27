@@ -18,13 +18,6 @@ const SchemeIcon = () => (
   </svg>
 )
 
-const SessionIcon = () => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M9 11l3 3L22 4" />
-    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
-  </svg>
-)
-
 // Sidebar nav rail item — a persistent, expandable, icon-labelled entry.
 // Distinct from a plain accordion: it's meant to read as page navigation
 // (active/expanded state gets a left accent bar + filled icon), not just a
@@ -56,20 +49,25 @@ function Home() {
   const [markScheme, setMarkScheme]         = useState(null)
   const [lessons, setLessons]               = useState([])
   const [selectedLesson, setSelectedLesson] = useState(null)
+  const [previousSchemesOpen, setPreviousSchemesOpen] = useState(false)
   const [panel1Open, setPanel1Open]         = useState(false)
-  const [panel2Open, setPanel2Open]         = useState(false)
   const [loading, setLoading]               = useState(false)
   const [progress, setProgress]             = useState(0)
   const [progressLabel, setProgressLabel]   = useState('')
   const [error, setError]                   = useState(null)
+  const [classesLoadError, setClassesLoadError] = useState(null)
+  const [lessonsLoadError, setLessonsLoadError] = useState(null)
   const [activeJobId, setActiveJobId] = useState(() => sessionStorage.getItem('markSchemeJobId'))
   const fileInputRef = useRef(null)
   const navigate = useNavigate()
 
   useEffect(() => {
-    getClasses().then(setClasses).catch(() => {})
-    getLessons().then(setLessons).catch(() => {})
+    getClasses().then(setClasses).catch(err => setClassesLoadError(err.message))
+    getLessons().then(setLessons).catch(err => setLessonsLoadError(err.message))
   }, [])
+
+  const sessionExpired = [classesLoadError, lessonsLoadError]
+    .some(message => /authentication required|invalid or expired token/i.test(message ?? ''))
 
   const handleFileChange = (e) => {
     const file = e.target.files[0] ?? null
@@ -78,8 +76,8 @@ function Home() {
     setError(null)
   }
 
-  const handleSelectLesson = (lesson) => {
-    setSelectedLesson(prev => prev?.id === lesson.id ? null : lesson)
+  const handleSelectLesson = (lesson, toggle = true) => {
+    setSelectedLesson(prev => toggle && prev?.id === lesson.id ? null : lesson)
     setMarkScheme(null)
     if (fileInputRef.current) fileInputRef.current.value = ''
     setError(null)
@@ -202,27 +200,6 @@ function Home() {
             ))}
           </SidebarNavItem>
 
-          <SidebarNavItem
-            icon={<SessionIcon />}
-            title="Previous marking sessions"
-            isOpen={panel2Open}
-            onToggle={() => setPanel2Open(o => !o)}
-            hasItems={lessons.length > 0}
-            emptyText="No marking sessions yet"
-          >
-            {lessons.map(l => (
-              <button
-                key={l.id}
-                type="button"
-                className="home-navitem-card"
-                onClick={() => navigate(`/student-feedback/${l.id}`)}
-              >
-                <span className="home-navitem-card-title">{l.lesson_title}</span>
-                <span className="home-navitem-card-sub">{l.class_name}</span>
-                <span className="home-navitem-card-date">{formatDate(l.created_at)}</span>
-              </button>
-            ))}
-          </SidebarNavItem>
         </aside>
 
         {/* ── Main pane — hero, action card, process strip ── */}
@@ -247,6 +224,14 @@ function Home() {
               </svg>
             </span>
           </div>
+
+          {(classesLoadError || lessonsLoadError) && (
+            <p className="home-mobile-load-error" role="alert">
+              {sessionExpired
+                ? 'Your sign-in has expired. Sign out and sign in again to load your classes and mark schemes.'
+                : 'Could not load your classes or mark schemes. Please refresh and try again.'}
+            </p>
+          )}
 
           <div className="home-field">
             <label className="home-field-label">
@@ -338,6 +323,43 @@ function Home() {
                 </button>
               </div>
             )}
+          </div>
+
+          <div className="home-previous-schemes-mobile">
+            <button
+              type="button"
+              className="home-previous-schemes-toggle"
+              aria-expanded={previousSchemesOpen}
+              aria-controls="home-previous-schemes-options"
+              onClick={() => setPreviousSchemesOpen(open => !open)}
+            >
+              <span>or pick a previous mark scheme</span>
+              <ChevronIcon />
+            </button>
+            <div
+              id="home-previous-schemes-options"
+              className="home-previous-schemes-options"
+              data-open={previousSchemesOpen}
+              inert={!previousSchemesOpen}
+            >
+              <div className="home-previous-schemes-list">
+                {lessons.length > 0 ? lessons.map(lesson => (
+                  <button
+                    key={lesson.id}
+                    type="button"
+                    className={`home-navitem-card${selectedLesson?.id === lesson.id ? ' is-selected' : ''}`}
+                    onClick={() => {
+                      handleSelectLesson(lesson, false)
+                      setPreviousSchemesOpen(false)
+                    }}
+                  >
+                    <span className="home-navitem-card-title">{lesson.lesson_title}</span>
+                    <span className="home-navitem-card-sub">{lesson.class_name}</span>
+                    <span className="home-navitem-card-date">{formatDate(lesson.created_at)}</span>
+                  </button>
+                )) : <p className="home-previous-schemes-empty">No previous mark schemes yet</p>}
+              </div>
+            </div>
           </div>
 
           <div className="home-encryption-hint">

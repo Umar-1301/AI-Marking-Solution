@@ -7,6 +7,7 @@ import { buildEvidenceSegments } from '../utils/evidenceSegments'
 import { renderOcrText } from '../utils/renderOcrText'
 import { nextToReview } from '../utils/reviewOrder'
 import { markText } from '../utils/reviewText'
+import { reviewPath } from '../utils/sessionRoutes'
 
 // Seconds the page has been visible since the last reset -- time in another
 // tab doesn't count towards the time spent on a review.
@@ -92,7 +93,7 @@ function SuggestionPanel({ suggestion, flagged }) {
   )
 }
 
-function ReviewEssayPage() {
+function ReviewEssayPage({ fromSessions }) {
   const { lessonId, studentId } = useParams()
   const navigate = useNavigate()
   const timer = useVisibleSeconds()
@@ -106,7 +107,7 @@ function ReviewEssayPage() {
   const [allDone, setAllDone] = useState(false)
 
   const currentId = Number(studentId)
-  const backToClass = () => navigate(`/review/${lessonId}`)
+  const backToClass = () => navigate(reviewPath(lessonId, fromSessions))
 
   useEffect(() => {
     // The class list first: it is what picks the blind checks, so the essay
@@ -122,7 +123,7 @@ function ReviewEssayPage() {
 
   const goToNext = (items) => {
     const next = nextToReview(items, currentId)
-    if (next) navigate(`/review/${lessonId}/${next.studentId}`)
+    if (next) navigate(reviewPath(lessonId, fromSessions, next.studentId))
     else setAllDone(true)
   }
 
@@ -266,9 +267,9 @@ function ReviewEssayPage() {
 
 // Keyed by student so moving to the next essay starts with fresh state and
 // a fresh timer.
-function ReviewEssay() {
+function ReviewEssay({ fromSessions = false }) {
   const { studentId } = useParams()
-  return <ReviewEssayPage key={studentId} />
+  return <ReviewEssayPage key={studentId} fromSessions={fromSessions} />
 }
 
 export default ReviewEssay

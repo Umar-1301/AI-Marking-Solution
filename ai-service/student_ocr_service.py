@@ -190,7 +190,8 @@ def extract_student_ocr_batch(
 def extract_student_ocr_pdf(
     pdf_bytes: bytes, count: int, deadline: float,
     monitor: dict | None = None,
-) -> list[str | None]:
+    allow_partial: bool = False,
+) -> list[str | None | dict]:
     if not 1 <= count <= 6:
         raise ValueError("OCR request must contain 1 to 6 pages")
     fields = {}
@@ -225,7 +226,12 @@ def extract_student_ocr_pdf(
             })
 
     try:
-        if result.get("page_count") != count or (result.get("metadata") or {}).get("failed_pages"):
+        if result.get("page_count") != count:
+            raise ValueError("Datalab did not process every batch page")
+        failed_pages = (result.get("metadata") or {}).get("failed_pages") or []
+        # The provider's failed_pages shape is not a stable page-key contract.
+        # Retry the whole chunk, then isolate unresolved pages one at a time.
+        if failed_pages:
             raise ValueError("Datalab did not process every batch page")
 
         texts = []
@@ -233,6 +239,9 @@ def extract_student_ocr_pdf(
             field = f"handwritten_work_page_{index}"
             value = structured.get(field)
             if not isinstance(value, str):
+                if allow_partial:
+                    texts.append({"error": "OCR did not return page text"})
+                    continue
                 raise ValueError(f"Could not map OCR text to batch page {index}")
             if not value.strip():
                 texts.append(None)
@@ -245,6 +254,9 @@ def extract_student_ocr_pdf(
                 else None for citation in citations
             ]
             if (not cited_pages or any(page != str(index) for page in cited_pages)):
+                if allow_partial:
+                    texts.append({"error": "OCR page citation did not match"})
+                    continue
                 raise ValueError(f"Could not map OCR text to batch page {index}")
             texts.append(value)
     except ValueError as error:

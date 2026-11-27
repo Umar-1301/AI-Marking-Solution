@@ -20,6 +20,26 @@ export class FileRejectedError extends Error {
 const MAX_BYTES = config.MAX_FILE_SIZE_MB * 1024 * 1024
 const PDF_READ_ERROR = 'This PDF could not be read. If it requires a password, upload an unlocked copy.'
 
+// Student uploads arrive via Blob storage, so the browser's page count cannot
+// be trusted when recording the upload receipt.
+export async function checkStudentUploadPages({ buffer, mimeType, pageCount }) {
+    const detected = await fileTypeFromBuffer(buffer)
+    let actualCount = 1
+    if (mimeType === 'application/pdf' || detected?.mime === 'application/pdf') {
+        try {
+            actualCount = (await PDFDocument.load(buffer)).getPageCount()
+        } catch {
+            throw new FileRejectedError('This student PDF could not be opened')
+        }
+    }
+    if (actualCount < 1 || actualCount > 5) {
+        throw new FileRejectedError('Student work must contain 1 to 5 pages')
+    }
+    if (pageCount !== actualCount) {
+        throw new FileRejectedError('Student upload page count does not match the file')
+    }
+}
+
 async function preparePdfForChecks(buffer) {
     let prepared = buffer
     try {
