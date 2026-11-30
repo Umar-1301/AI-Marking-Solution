@@ -209,7 +209,14 @@ router.get('/:id/questions', async (req, res, next) => {
                 && q.question_text !== 'value not found' ? q.question_text : null,
         }))
 
-        res.json({ paper_type: paperType, questions: questionsList })
+        const skippedQuestions = (Array.isArray(parsedScheme.skipped_questions)
+            ? parsedScheme.skipped_questions : [])
+            .map(item => ({
+                question_number: item?.question_number ?? null,
+                reason: item?.reason ?? null,
+            }))
+
+        res.json({ paper_type: paperType, questions: questionsList, skipped_questions: skippedQuestions })
     } catch (err) {
         next(err)
     }
@@ -272,7 +279,6 @@ router.post('/:sourceLessonId/reuse', async (req, res, next) => {
         try { parsedScheme = source.structured_scheme ? JSON.parse(source.structured_scheme) : {} }
         catch { parsedScheme = {} }
         const hasMultipleQuestions = parsedScheme.paper_type === 'multi'
-            && (parsedScheme.questions ?? []).length > 1
 
         res.json({
             id: lessonId,
@@ -371,7 +377,6 @@ router.post('/',
             // via GET /:id/questions, not carried through this one-time stream.
             const parsedScheme = ocrResult.structured_scheme ?? {}
             const hasMultipleQuestions = parsedScheme.paper_type === 'multi'
-                && (parsedScheme.questions ?? []).length > 1
 
             emit({
                 type: 'done',

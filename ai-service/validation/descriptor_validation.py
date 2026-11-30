@@ -12,6 +12,7 @@ import unicodedata
 from typing import Any
 
 from observability.event_log import log_descriptor_validation_comparison
+from validation.band_levels import is_points_objective
 
 
 DESCRIPTOR_LIST_MISMATCH = "descriptor_list_mismatch"
@@ -125,8 +126,8 @@ def validate_descriptor_shapes(
 ) -> list[dict[str, Any]]:
     """Check model descriptor boundaries against source-derived boundaries.
 
-    The supplied scheme is never modified. The caller is responsible for
-    logging returned issues and preventing invalid data from being stored.
+    The supplied scheme is never modified. Per-question extraction logs
+    boundary issues as advisory; content integrity remains the hard gate.
     """
     if not isinstance(structured_scheme, dict):
         raise TypeError("structured_scheme must be a dictionary")
@@ -154,7 +155,7 @@ def validate_descriptor_shapes(
             # Point-based questions are extracted as the sentinel AO
             # "General". They have no level/band provenance to validate or
             # enrich, so retain the model's extracted data unchanged.
-            if is_general_assessment_objective(ao):
+            if is_points_objective(objective):
                 continue
 
             bands = objective.get("bands")

@@ -1062,7 +1062,7 @@ export const markSchemeJobDb = {
             const hasMultiple = (() => {
                 try {
                     const parsed = JSON.parse(ocrResult.structured_scheme || '{}')
-                    return parsed.paper_type === 'multi' && (parsed.questions ?? []).length > 1
+                    return parsed.paper_type === 'multi'
                 } catch { return false }
             })()
 

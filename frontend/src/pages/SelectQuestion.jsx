@@ -11,6 +11,7 @@ function SelectQuestion() {
   const navigate = useNavigate()
 
   const [questions, setQuestions] = useState(null)
+  const [skipped, setSkipped] = useState([])
   const [error, setError] = useState(null)
   const [notFound, setNotFound] = useState(false)
   const [pickingQuestion, setPickingQuestion] = useState(false)
@@ -30,8 +31,9 @@ function SelectQuestion() {
       .then(data => {
         const list = data.questions ?? []
         setQuestions(list)
-        // Nothing to pick on a single-question paper -- go straight to
-        // confirming its wording.
+        setSkipped(data.skipped_questions ?? [])
+        // One available question needs no choice, even if other questions
+        // from a multi-question paper were omitted.
         if (list.length === 1) chooseQuestion(0, list)
       })
       .catch(() => setNotFound(true))
@@ -86,6 +88,14 @@ function SelectQuestion() {
             <p className="question-picker-hint">Loading questions…</p>
           ) : (
             <>
+              {skipped.length > 0 && (
+                <p className="question-picker-skipped" role="status">
+                  {skipped.length === 1 ? 'One question' : `${skipped.length} questions`} could not be prepared for marking
+                  and {skipped.length === 1 ? 'was' : 'were'} left out:{' '}
+                  {skipped.map(item => item.question_number ?? 'unnamed').join(', ')}.
+                  You can still mark the available questions.
+                </p>
+              )}
               {questions.length > 1 && (
                 <>
                   <p className="question-picker-hint">

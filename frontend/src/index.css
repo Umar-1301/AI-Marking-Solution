@@ -4176,6 +4176,15 @@ body::after {
   line-height: 1.5;
 }
 
+.question-picker-skipped {
+  margin: 0 0 1.25rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
 .question-picker-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;

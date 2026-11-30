@@ -60,3 +60,28 @@ class MarkSchemeExtraction(StrictBaseModel):
     total_marks: int | NotFound
     delimiter_token: str
     questions: list[Question]
+
+
+class OutlineQuestion(StrictBaseModel):
+    question_number: str
+    marks: int | NotFound
+    description: str
+    section_start: str
+
+
+class SharedSection(StrictBaseModel):
+    title: str
+    section_start: str
+    applies_to: list[str]
+
+
+class MarkSchemeOutline(StrictBaseModel):
+    total_marks: int | NotFound
+    delimiter_token: str
+    questions: list[OutlineQuestion]
+    shared_sections: list[SharedSection]
+
+
+class SingleQuestionExtraction(StrictBaseModel):
+    delimiter_token: str
+    question: Question

@@ -24,19 +24,17 @@ from starlette.concurrency import run_in_threadpool
 sys.path.append(str(Path(__file__).parent))
 
 from llm_service import (
-    DescriptorContentIntegrityError,
     DescriptorValidationError,
     ExtractionError,
     FinalMarkingValidationError,
     MarkingDeadlineExceeded,
-    extract_mark_scheme,
     marking_deadline,
     generate_aggregation_response,
     generate_final_marking_response,
-    generate_thread_description_response,
     generate_llm_response,
 )
 from ocr_service import extract_text_from_file
+from scheme_extraction import describe_threads_by_question, extract_checked_scheme
 from student_ocr_service import (
     extract_student_ocr_batch, extract_student_ocr_pdf, extract_student_ocr_with_raw,
 )
@@ -57,11 +55,6 @@ from specialists.orchestrate import (
     mark_ao_with_specialists,
 )
 from specialists.resolve import resolve_specialist_final_result
-from validation.descriptor_id_enrichment import add_descriptor_ids
-from validation.descriptor_integrity_validation import (
-    validate_descriptor_content_integrity,
-)
-from validation.descriptor_validation import validate_descriptor_shapes
 from validation.mark_int_validation import validate_mark_totals
 from transformations.segment_transormation import transform_segment_mark_scheme
 from aggregation.next_band_threads import get_next_band_threads
@@ -167,53 +160,19 @@ def _process_mark_scheme_ocr(file: UploadFile, x_mark_scheme_deadline: str | Non
 
     clean_text = ms_ocr_sanitisation.sanitize(raw_text)
 
-    # clean_text (not wrapped_text) is what gets returned/stored — the
-    # delimiter markers are a prompt-construction detail for the extraction
-    # call only, never part of the mark scheme content itself.
-    wrapped_text, token = ms_ocr_sanitisation.wrap_for_prompt(clean_text)
+    # The outline and every question use a fresh delimiter token. The raw
+    # clean text is still what gets stored, and every call uses this job's
+    # remaining time rather than starting a fresh timeout.
     log_mark_scheme_stage("extraction", "start")
-    structured_scheme   = extract_mark_scheme(
-        wrapped_text, token, timeout_seconds=time_left()
+    structured_scheme = extract_checked_scheme(
+        clean_text, time_left, log_descriptor_validation_issues,
     )
-    log_mark_scheme_stage("extraction", "pass")
-
-    # Keep descriptor validation as deliberately separate layers. The boundary
-    # check verifies that the application and model found the same points;
-    # content integrity verifies that joining the model points preserves the
-    # complete raw descriptor text. Only then can deterministic IDs be added.
-    log_mark_scheme_stage("descriptor_shape", "start")
-    descriptor_shape_issues = validate_descriptor_shapes(structured_scheme)
-    if descriptor_shape_issues:
-        log_descriptor_validation_issues(descriptor_shape_issues)
-        raise DescriptorValidationError(
-            "Extracted descriptor boundaries did not match the source descriptor"
-        )
-    log_mark_scheme_stage("descriptor_shape", "pass")
-
-    log_mark_scheme_stage("descriptor_content", "start")
-    descriptor_content_issues = validate_descriptor_content_integrity(
-        structured_scheme
+    log_mark_scheme_stage(
+        "extraction", "pass",
+        f"kept={len(structured_scheme['questions'])} skipped={len(structured_scheme['skipped_questions'])}",
     )
-    if descriptor_content_issues:
-        log_descriptor_validation_issues(descriptor_content_issues)
-        raise DescriptorContentIntegrityError(
-            "Extracted descriptor content did not match the raw descriptor"
-        )
-    log_mark_scheme_stage("descriptor_content", "pass")
 
-    log_mark_scheme_stage("descriptor_ids", "start")
-    structured_scheme, descriptor_id_issues = add_descriptor_ids(
-        structured_scheme
-    )
-    if descriptor_id_issues:
-        log_descriptor_validation_issues(descriptor_id_issues)
-        raise DescriptorValidationError(
-            "Descriptor provenance IDs could not be generated safely"
-        )
-    log_mark_scheme_stage("descriptor_ids", "pass")
-
-    # This operates after all descriptor transformations so the object returned
-    # by /ocr has passed every deterministic post-extraction validation.
+    # Mark totals are checked after per-question descriptor validation.
     log_mark_scheme_stage("mark_totals", "start")
     structured_scheme, corrections = validate_mark_totals(
         structured_scheme,
@@ -224,23 +183,23 @@ def _process_mark_scheme_ocr(file: UploadFile, x_mark_scheme_deadline: str | Non
     log_mark_scheme_stage("thread_extraction", "start")
     thread_scheme_input = transform_segment_mark_scheme(structured_scheme)
 
-    thread_scheme_text = _json.dumps(thread_scheme_input, ensure_ascii=False)
-    thread_scheme_text, lookalikes = (
-        ms_ocr_sanitisation.strip_delimiter_like_patterns(thread_scheme_text)
-    )
-    if lookalikes:
-        log_security_stripped(lookalikes)
-
-    wrapped_thread_scheme, thread_token = ms_ocr_sanitisation.wrap_for_prompt(
-        thread_scheme_text
-    )
-    thread_scheme = generate_thread_description_response(
-        wrapped_thread_scheme,
-        thread_token,
-        timeout_seconds=time_left(),
-    )
+    thread_scheme, thread_skipped = describe_threads_by_question(thread_scheme_input, time_left)
+    if thread_skipped:
+        structured_scheme["skipped_questions"].extend(thread_skipped)
+        available = set(thread_scheme["questions"])
+        structured_scheme["questions"] = [
+            question for question in structured_scheme["questions"]
+            if question["question_number"] in available
+        ]
+        if not structured_scheme["questions"]:
+            raise DescriptorValidationError("No question has a usable thread description")
+        if structured_scheme["paper_type"] == "single":
+            raise DescriptorValidationError("The question's thread description could not be extracted")
     time_left()
-    log_mark_scheme_stage("thread_extraction", "pass")
+    log_mark_scheme_stage(
+        "thread_extraction", "pass",
+        f"kept={len(structured_scheme['questions'])} skipped={len(thread_skipped)}",
+    )
 
     return {
         "text": clean_text,

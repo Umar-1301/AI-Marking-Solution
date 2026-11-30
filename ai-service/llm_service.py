@@ -13,7 +13,10 @@ from openai._constants import DEFAULT_CONNECTION_LIMITS
 from observability import cost_tracker
 from openai_gate import GatedTransport
 from dotenv import load_dotenv
-from prompts import SYSTEM_PROMPT, build_user_prompt, EXTRACTION_SYSTEM_PROMPT, build_extraction_prompt
+from prompts import (
+    SYSTEM_PROMPT, build_user_prompt, EXTRACTION_SYSTEM_PROMPT,
+    build_extraction_prompt, build_outline_prompt, build_question_extraction_prompt,
+)
 from segmentation.seg_prompt import SYSTEM_PROMPT as SEGMENTATION_SYSTEM_PROMPT, build_segmentation_user_prompt
 from aggregation.aggregation_prompt import (
     SYSTEM_PROMPT as AGGREGATION_SYSTEM_PROMPT,
@@ -25,7 +28,7 @@ from transformations.thread_description_prompt import (
 )
 from transformations.fm_descriptor_to_thread import fm_descriptor_to_thread
 from security.ms_ocr_sanitisation import verify_token
-from schemas.ms_schema import MarkSchemeExtraction
+from schemas.ms_schema import MarkSchemeExtraction, MarkSchemeOutline, SingleQuestionExtraction
 from schemas.marking_result_schema import MarkingResult
 from schemas.segmented_result import SegmentationResult
 from schemas.aggregation_schema import AggregationResult
@@ -322,8 +325,8 @@ def _marking_rubric_without_constraints(rubric):
     return json.dumps(marking_rubric, ensure_ascii=False)
 
 
-def extract_mark_scheme(scheme_text, expected_token, timeout_seconds=None):
-    user_prompt = build_extraction_prompt(scheme_text)
+def _parse_scheme_extraction(user_prompt, response_format, expected_token, timeout_seconds=None):
+    """Use the existing request gate and token checks for each extraction call."""
     request_client = (
         client.with_options(timeout=timeout_seconds, max_retries=0)
         if timeout_seconds is not None else client
@@ -341,7 +344,7 @@ def extract_mark_scheme(scheme_text, expected_token, timeout_seconds=None):
                 {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
                 {"role": "user",   "content": user_prompt}
             ],
-            response_format=MarkSchemeExtraction,
+            response_format=response_format,
         )
     except LengthFinishReasonError as e:
         log_extraction_truncated(str(e))
@@ -376,9 +379,34 @@ def extract_mark_scheme(scheme_text, expected_token, timeout_seconds=None):
     # should fail rather than return something unverified.
     verify_token(expected_token, result.delimiter_token)
 
-    structured_scheme = result.model_dump(exclude={"delimiter_token"})
+    return result.model_dump(exclude={"delimiter_token"})
 
-    return structured_scheme
+
+def extract_mark_scheme(scheme_text, expected_token, timeout_seconds=None):
+    """Whole-paper extraction retained for callers outside the /ocr pipeline."""
+    return _parse_scheme_extraction(
+        build_extraction_prompt(scheme_text), MarkSchemeExtraction,
+        expected_token, timeout_seconds,
+    )
+
+
+def extract_question_outline(scheme_text, expected_token, timeout_seconds=None):
+    return _parse_scheme_extraction(
+        build_outline_prompt(scheme_text), MarkSchemeOutline,
+        expected_token, timeout_seconds,
+    )
+
+
+def extract_mark_scheme_question(
+    scheme_text, expected_token, question_number, marks, description,
+    all_question_numbers, timeout_seconds=None,
+):
+    return _parse_scheme_extraction(
+        build_question_extraction_prompt(
+            scheme_text, question_number, marks, description, all_question_numbers,
+        ),
+        SingleQuestionExtraction, expected_token, timeout_seconds,
+    )["question"]
 
 
 def generate_thread_description_response(scheme_text, expected_token, timeout_seconds=None):

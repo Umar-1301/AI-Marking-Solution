@@ -4,11 +4,9 @@ from copy import deepcopy
 import re
 import unicodedata
 from typing import Any
+from validation.band_levels import is_points_objective, level_numbers
 
-from validation.descriptor_validation import (
-    is_general_assessment_objective,
-    split_descriptor_bullets,
-)
+from validation.descriptor_validation import split_descriptor_bullets
 
 
 DESCRIPTOR_ID_UNAVAILABLE = "descriptor_id_unavailable"
@@ -71,7 +69,8 @@ def add_descriptor_ids(
     The supplied scheme is never modified. This function rebuilds descriptor
     points from the complete raw ``descriptor`` text, so the stored ``text``
     values originate from the application parser—not from the LLM's list.
-    The caller must run both descriptor validation gates first.
+    The caller must run content-integrity validation first. Boundary
+    differences may be logged as advisory before these source-derived IDs.
     """
     if not isinstance(structured_scheme, dict):
         raise TypeError("structured_scheme must be a dictionary")
@@ -96,14 +95,16 @@ def add_descriptor_ids(
                 continue
 
             ao = objective.get("ao")
-            if is_general_assessment_objective(ao):
+            if is_points_objective(objective):
                 continue
 
             bands = objective.get("bands")
             if not isinstance(bands, list):
                 continue
 
-            for band_data in bands:
+            numbers = level_numbers(bands) or [None] * len(bands)
+
+            for band_data, band_number in zip(bands, numbers):
                 if not isinstance(band_data, dict):
                     continue
 
@@ -111,7 +112,7 @@ def add_descriptor_ids(
                 model_descriptors = band_data.get("descriptors")
                 application_descriptors = split_descriptor_bullets(descriptor)
                 ao_component = _normalise_ao(ao) if isinstance(ao, str) else None
-                band_component = _band_number(band_data.get("band"))
+                band_component = str(band_number) if band_number is not None else None
                 if (
                     not application_descriptors
                     or ao_component is None

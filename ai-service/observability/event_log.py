@@ -224,12 +224,13 @@ def _write_descriptor_debug(label: str, payload: dict) -> None:
 
 
 def log_descriptor_validation_issues(issues: list[dict]) -> None:
-    """Log the failed rule and location without printing source text."""
+    """Log a failed or advisory rule and location without source text."""
     for issue in issues:
         payload = dict(issue)
         _write_descriptor_debug("Validation issue", payload)
         logger.warning(
-            "[VALIDATION] status=failed rule=%s question=%s ao=%s band=%s reason=%s",
+            "[VALIDATION] status=%s rule=%s question=%s ao=%s band=%s reason=%s",
+            payload.get("status", "failed"),
             payload.get("rule", "unknown"),
             payload.get("question_number", "-"),
             payload.get("ao", "-"),
