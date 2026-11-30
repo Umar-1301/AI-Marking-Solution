@@ -9,6 +9,7 @@ import functools
 import json
 from typing import Any, Callable
 
+from openai import OpenAIError
 from pydantic import ValidationError
 
 from llm_service import (
@@ -23,6 +24,7 @@ from llm_service import (
 from security import ms_ocr_sanitisation
 from specialists.parallel import run_calls
 from validation.band_levels import is_points_objective, mark_range
+from validation.outline_coverage import alnum_with_map as _alnum_with_map, possibly_missing
 from validation.scheme_checks import CONTENT_REASON, check_questions
 
 # Questions x characters above which each question sees only its section:
@@ -32,6 +34,8 @@ _MIN_SECTION_CHARS = 300  # a shorter "section" means the start was found in the
 _EXTRACTION_FAILED = "it could not be extracted from the mark scheme"
 _WRONG_GRID = "the mark grid found for it did not match its marks, so it may belong to another question"
 _THREAD_FAILED = "its marking threads could not be described"
+_OUTLINE_RETRY_HEADROOM = 60  # reserve time for question and thread extraction
+_OUTLINE_RETRY_TIMEOUT = 20
 
 
 class WrongQuestionGridError(ExtractionIncompleteError):
@@ -50,18 +54,6 @@ def _unique_numbers(numbers: list[str]) -> list[str]:
         seen[number] = seen.get(number, 0) + 1
         unique.append(number if seen[number] == 1 else f"{number} ({seen[number]})")
     return unique
-
-
-def _alnum_with_map(text: str) -> tuple[str, list[int]]:
-    """Lower-case letters and digits only, with each one's index in text --
-    so a section start matches whatever bold marks, pipes or spacing the
-    OCR put around it."""
-    chars, index = [], []
-    for i, ch in enumerate(text):
-        if ch.isalnum():
-            chars.append(ch.casefold())
-            index.append(i)
-    return "".join(chars), index
 
 
 def _number_key(number) -> str:
@@ -200,13 +192,14 @@ def _extract_or_skip(text, item, all_numbers, whole_text, time_left):
         return None, reason
 
 
-def extract_mark_scheme_by_question(
-    clean_text: str, time_left: Callable[[], float] | None = None,
-) -> dict[str, Any]:
-    """Return extracted questions, omissions, and an internal retry outline."""
+def _outline(clean_text: str, time_left: Callable[[], float] | None,
+             retry: bool = False) -> tuple[dict, list[dict], list[dict]]:
+    """Extract an outline and identify printed sections or questions it may have missed."""
     wrapped, token = ms_ocr_sanitisation.wrap_for_prompt(clean_text)
     outline = extract_question_outline(
-        wrapped, token, timeout_seconds=_remaining(time_left),
+        wrapped, token,
+        timeout_seconds=min(_OUTLINE_RETRY_TIMEOUT, _remaining(time_left)) if retry and time_left
+        else _remaining(time_left),
     )
     items = outline.get("questions") or []
     if not items:
@@ -215,6 +208,28 @@ def extract_mark_scheme_by_question(
     for item, number in zip(items, numbers):
         item["printed_number"] = item["question_number"]  # what applies_to uses
         item["question_number"] = number
+    return outline, items, possibly_missing(clean_text, items)
+
+
+def extract_mark_scheme_by_question(
+    clean_text: str, time_left: Callable[[], float] | None = None,
+) -> dict[str, Any]:
+    """Return extracted questions, omissions, and an internal retry outline."""
+    outline, items, missing = _outline(clean_text, time_left)
+    if any(item["name"].startswith("Section") for item in missing) and (
+        time_left is None or _remaining(time_left) > _OUTLINE_RETRY_HEADROOM
+    ):
+        print("[SCHEME EXTRACTION] retrying the outline once", flush=True)
+        try:
+            again = _outline(clean_text, time_left, retry=True)
+        except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError, OpenAIError) as error:
+            print(f"[SCHEME EXTRACTION] outline retry failed: {type(error).__name__}", flush=True)
+        else:
+            if len(again[2]) < len(missing):
+                outline, items, missing = again
+    numbers = [item["question_number"] for item in items]
+    if missing:
+        print(f"[SCHEME EXTRACTION] outline may have missed: {', '.join(m['name'] for m in missing)}", flush=True)
 
     texts = question_texts(clean_text, items, outline.get("shared_sections") or [])
     results = run_calls([
@@ -237,6 +252,7 @@ def extract_mark_scheme_by_question(
         "total_marks": outline.get("total_marks"),
         "questions": questions,
         "skipped_questions": skipped,
+        "possibly_missing": missing,
         "outline_questions": [{**item, "text": texts[item["question_number"]]} for item in items],
     }
 

@@ -2,6 +2,7 @@ import unittest
 
 import specialists.orchestrate as orchestrate
 from specialists.calibration import calibration_for, combine_calibrated, fine_score
+from specialists.combine import mark_for_level
 
 BAND_MARKS = [
     {"band": "Level 1", "marks": "1-3"},
@@ -39,6 +40,15 @@ class LevelTests(unittest.TestCase):
 
 
 class MarkWithinBandTests(unittest.TestCase):
+    def test_named_bands_are_numbered_by_mark_range_for_scoring(self):
+        named = [{"band": "Developing", "marks": "1-3"},
+                 {"band": "Secure", "marks": "4-6"},
+                 {"band": "Confident", "marks": "7-9"}]
+        self.assertEqual(mark_for_level(2, named), {"band": "Secure", "marks": 5})
+        result = combine_calibrated([2, 2, 2], 2.3, named,
+                                    {"cuts": [2.0, 2.5], "near_boundary_margin": 0.1})
+        self.assertEqual(result["band"], "Secure")
+
     def test_mark_moves_through_the_band_with_the_score(self):
         self.assertEqual(combine(1.0)["marks"], 1)
         self.assertEqual(combine(2.1)["marks"], 3)
@@ -75,6 +85,18 @@ class CalibrationLookupTests(unittest.TestCase):
     def test_unknown_mark_scheme_has_no_calibration(self):
         ao = {"ao": "AO2", "threads": {"a": {"levels": [{"descriptor_id": "ao2-1a", "text": "Some comment"}]}}}
         self.assertIsNone(calibration_for(ao))
+
+
+class SpecialistRoutingTests(unittest.TestCase):
+    def test_named_bands_with_thread_descriptors_use_general_engine(self):
+        question = {"assessment_objectives": {"AO4": {
+            "band_marks": [{"band": "Developing", "marks": "1-3"},
+                           {"band": "Secure", "marks": "4-6"}],
+            "threads": {"a": {"levels": [{"descriptor_id": "ao4-1a"},
+                                           {"descriptor_id": "ao4-2a"}]}}}}}
+        self.assertIsNotNone(orchestrate.general_engine_ao(question))
+        question["assessment_objectives"]["AO4"]["band_marks"] = [{"band": "1 mark", "marks": "1"}]
+        self.assertIsNone(orchestrate.general_engine_ao(question))
 
 
 class RunsPerThreadTests(unittest.TestCase):

@@ -9,9 +9,18 @@ import re
 from collections import Counter
 
 from final_marking.context import mark_range
+from validation.band_levels import level_numbers
 
 _LEVEL = re.compile(r"-(\d+)[a-z]+$")
 _BAND_NUMBER = re.compile(r"\d+")
+
+
+def _numbers(band_marks: list[dict]) -> list[int | None]:
+    numbers = level_numbers(band_marks)
+    if numbers is not None:
+        return numbers
+    return [int(match.group()) if (match := _BAND_NUMBER.search(band["band"])) else None
+            for band in band_marks]
 
 
 def _level_of(descriptor_id: str) -> int | None:
@@ -84,9 +93,8 @@ def mark_for_level(overall_level: int, band_marks: list[dict]) -> dict:
     [{"band": "Level 1", "marks": "1-3"}, ...] -- same shape already used
     throughout final_marking/context.py.
     """
-    for band in band_marks:
-        match = _BAND_NUMBER.search(band["band"])
-        if match and int(match.group()) == overall_level:
+    for band, number in zip(band_marks, _numbers(band_marks)):
+        if number == overall_level:
             low, high = mark_range(band["marks"])
             return {"band": band["band"], "marks": (low + high) // 2}
     raise ValueError(f"No band found for level {overall_level} in supplied band_marks")

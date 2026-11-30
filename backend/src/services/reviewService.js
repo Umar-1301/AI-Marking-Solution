@@ -36,7 +36,7 @@ export function selectedQuestionExtraction(ocrRow) {
 // A band is a level only if it is labelled like one ("Level 3", "Band 2",
 // or a bare number such as a "0" band) -- a points question's "1 mark"
 // band is not.
-const LEVEL_LABEL = /^\s*(?:(?:level|band)\s*)?(\d+)\s*$/i
+const LEVEL_LABEL = /^\s*(?:(?:level|band)\s*(\d+)(?![\d.]|\s*[-–]\s*\d)|(\d+)\s*$)/i
 
 export function levelsFor(questionExtraction) {
     const aos = Object.values(questionExtraction?.assessment_objectives ?? {})
@@ -44,9 +44,12 @@ export function levelsFor(questionExtraction) {
     const levels = []
     for (const band of aos[0].band_marks) {
         const label = typeof band.band === 'string' ? band.band.match(LEVEL_LABEL) : null
+        if (!label) return null
+        const level = Number(label[1] ?? label[2])
         const numbers = String(band.marks ?? '').match(/\d+/g)?.map(Number)
-        if (!label || !numbers?.length) return null
-        levels.push({ level: Number(label[1]), min: Math.min(...numbers), max: Math.max(...numbers) })
+            ?? (level === 0 ? [0] : null)
+        if (!numbers?.length) return null
+        levels.push({ level, min: Math.min(...numbers), max: Math.max(...numbers) })
     }
     if (levels.filter(item => item.max > 0).length < 2) return null
     // Teachers must be able to give no credit (a blank or off-task answer)

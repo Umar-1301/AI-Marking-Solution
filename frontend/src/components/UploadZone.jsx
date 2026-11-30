@@ -6,7 +6,7 @@ const IS_DEV = import.meta.env.DEV
 
 const MAX_BYTES = 5 * 1024 * 1024  // 5 MB
 const MAX_STUDENT_PDF_PAGES = 30
-const MAX_MARK_SCHEME_PDF_PAGES = 50
+const MAX_MARK_SCHEME_PDF_PAGES = 150
 
 const EXT_MIME = {
   jpg:  'image/jpeg',

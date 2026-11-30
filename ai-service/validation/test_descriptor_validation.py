@@ -48,6 +48,11 @@ class DescriptorValidationTests(unittest.TestCase):
         self.assertEqual(validate_descriptor_content_integrity(source), [])
         return add_descriptor_ids(source)
 
+    def test_ocr_spacing_difference_preserves_descriptor_content(self):
+        source = _scheme(descriptor="Basic marks.Quotations are relevant.",
+                         descriptors=["Basic marks. Quotations are relevant."])
+        self.assertEqual(validate_descriptor_content_integrity(source), [])
+
     def test_matching_bullets_are_enriched_with_deterministic_ids(self):
         source = _scheme()
 

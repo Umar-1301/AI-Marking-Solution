@@ -33,6 +33,11 @@ def normalise_descriptor_content(value: str) -> str:
     return " ".join(normalised.split()).casefold()
 
 
+def _comparison_key(normalised: str) -> str:
+    """Ignore OCR spacing while preserving every character and its order."""
+    return "".join(normalised.split())
+
+
 def _issue(
     *,
     question_number: object,
@@ -123,7 +128,8 @@ def validate_descriptor_content_integrity(
                     isinstance(descriptor, str)
                     and valid_model_list
                     and bool(normalised_descriptor)
-                    and normalised_descriptor == normalised_flattened
+                    and _comparison_key(normalised_descriptor)
+                    == _comparison_key(normalised_flattened)
                 )
 
                 log_descriptor_integrity_comparison(

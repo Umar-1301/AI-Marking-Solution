@@ -12,6 +12,7 @@ function SelectQuestion() {
 
   const [questions, setQuestions] = useState(null)
   const [skipped, setSkipped] = useState([])
+  const [possiblyMissing, setPossiblyMissing] = useState([])
   const [error, setError] = useState(null)
   const [notFound, setNotFound] = useState(false)
   const [pickingQuestion, setPickingQuestion] = useState(false)
@@ -32,6 +33,7 @@ function SelectQuestion() {
         const list = data.questions ?? []
         setQuestions(list)
         setSkipped(data.skipped_questions ?? [])
+        setPossiblyMissing(data.possibly_missing ?? [])
         // One available question needs no choice, even if other questions
         // from a multi-question paper were omitted.
         if (list.length === 1) chooseQuestion(0, list)
@@ -94,6 +96,12 @@ function SelectQuestion() {
                   and {skipped.length === 1 ? 'was' : 'were'} left out:{' '}
                   {skipped.map(item => item.question_number ?? 'unnamed').join(', ')}.
                   You can still mark the available questions.
+                </p>
+              )}
+              {possiblyMissing.length > 0 && (
+                <p className="question-picker-skipped" role="status">
+                  The mark scheme may contain {possiblyMissing.map(item => item.name ?? 'another question').join(', ')}
+                  {' '}that we could not find in the question list. Check the available questions before continuing.
                 </p>
               )}
               {questions.length > 1 && (

@@ -215,8 +215,12 @@ router.get('/:id/questions', async (req, res, next) => {
                 question_number: item?.question_number ?? null,
                 reason: item?.reason ?? null,
             }))
+        const possiblyMissing = (Array.isArray(parsedScheme.possibly_missing)
+            ? parsedScheme.possibly_missing : [])
+            .map(item => ({ name: item?.name ?? null, reason: item?.reason ?? null }))
 
-        res.json({ paper_type: paperType, questions: questionsList, skipped_questions: skippedQuestions })
+        res.json({ paper_type: paperType, questions: questionsList,
+            skipped_questions: skippedQuestions, possibly_missing: possiblyMissing })
     } catch (err) {
         next(err)
     }
