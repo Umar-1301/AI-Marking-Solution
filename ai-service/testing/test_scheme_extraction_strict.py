@@ -13,6 +13,7 @@ import scheme_extraction
 import main
 from llm_service import DescriptorValidationError, ExtractionIncompleteError
 from validation.scheme_checks import check_questions
+from transformations.segment_transormation import transform_segment_mark_scheme
 
 
 def _question(number, marks):
@@ -104,6 +105,38 @@ class StrictExtractionTests(unittest.TestCase):
         self.assertEqual([q["question_number"] for q in result["questions"]], ["01", "02"])
         self.assertEqual(result["skipped_questions"], [])
         self.assertEqual(len(result["outline_questions"]), 2)
+
+    def test_missing_section_retries_outline_and_keeps_better_result(self):
+        text = "### Section A\n### Question 1\nFirst question.\n### Section B\n### Question 2\nSecond question."
+        outlines = [
+            {"questions": [{"question_number": "1", "marks": 6, "description": "Section A",
+                            "section_start": "First question"}], "shared_sections": []},
+            {"questions": [{"question_number": "1", "marks": 6, "description": "Section A",
+                            "section_start": "First question"},
+                           {"question_number": "2", "marks": 6, "description": "Section B",
+                            "section_start": "Second question"}], "shared_sections": []},
+        ]
+
+        def extract(_wrapped, _token, number, marks, *_args, **_kwargs):
+            return _question(number, marks)
+
+        with mock.patch.object(scheme_extraction, "extract_question_outline", side_effect=outlines) as outline, \
+             mock.patch.object(scheme_extraction, "extract_mark_scheme_question", extract):
+            result = scheme_extraction.extract_mark_scheme_by_question(text, lambda: 100.0)
+        self.assertEqual(outline.call_count, 2)
+        self.assertEqual(outline.call_args_list[1].kwargs["timeout_seconds"], 20)
+        self.assertEqual([q["question_number"] for q in result["questions"]], ["1", "2"])
+        self.assertEqual(result["possibly_missing"], [])
+
+    def test_low_deadline_headroom_keeps_first_outline_and_warning(self):
+        text = "### Section A\n### Question 1\nFirst question.\n### Section B\nMissing writing question."
+        outline = {"questions": [{"question_number": "1", "marks": 6, "description": "Section A",
+                                 "section_start": "First question"}], "shared_sections": []}
+        with mock.patch.object(scheme_extraction, "extract_question_outline", return_value=outline) as extract_outline, \
+             mock.patch.object(scheme_extraction, "extract_mark_scheme_question", return_value=_question("1", 6)):
+            result = scheme_extraction.extract_mark_scheme_by_question(text, lambda: 42.0)
+        extract_outline.assert_called_once()
+        self.assertEqual([item["name"] for item in result["possibly_missing"]], ["Section B"])
 
     def test_one_failed_question_is_reported_and_other_question_kept(self):
         def outline(*args, **kwargs):
@@ -253,6 +286,30 @@ class StrictExtractionTests(unittest.TestCase):
             ["ao4-1a", "ao4-1b"],
         )
 
+    def test_ao_typo_and_glued_level_label_reach_descriptor_ids(self):
+        question = _question("01", 6)
+        objective = question["assessment_objectives"][0]
+        objective["ao"] = "A05"
+        objective["bands"][0]["band"] = "Level 1Basic"
+        objective["bands"][1]["band"] = "Level 2Clear"
+        checked = check_questions({"questions": [question]})
+        self.assertEqual(checked["skipped_questions"], [])
+        fixed = checked["questions"][0]["assessment_objectives"][0]
+        self.assertEqual(fixed["ao"], "AO5")
+        self.assertEqual(fixed["bands"][0]["descriptors"][0]["id"], "ao5-1a")
+
+    def test_zero_marks_wording_does_not_create_a_thread_level(self):
+        question = _question("01", 6)
+        objective = question["assessment_objectives"][0]
+        objective["bands"].insert(0, {"band": "Level 0", "marks": "0 marks",
+                                       "descriptor": "Nothing to reward.",
+                                       "descriptors": ["Nothing to reward."]})
+        checked = check_questions({"questions": [question]})
+        threads = transform_segment_mark_scheme(checked)["questions"]["01"]["assessment_objectives"]["AO4"]
+        self.assertEqual([level["descriptor_id"] for level in threads["threads"]["a"]["levels"]],
+                         ["ao4-1a", "ao4-2a"])
+        self.assertEqual(threads["band_marks"][0], {"band": "Level 0", "marks": "0 marks"})
+
     def test_source_anchored_points_repair_a_grid_heading(self):
         question = _question("01", 6)
         bands = question["assessment_objectives"][0]["bands"]
@@ -282,7 +339,8 @@ class UploadValidationTests(unittest.TestCase):
         file = SimpleNamespace(file=BytesIO(b"PDF bytes"), filename="scheme.pdf")
         extracted = {"paper_type": "multi", "total_marks": 12,
                      "questions": [_question("01", 6), _question("02", 6)],
-                     "skipped_questions": []}
+                     "skipped_questions": [],
+                     "possibly_missing": [{"name": "Section C", "reason": "not in outline"}]}
         threads = {"questions": {"01": {"assessment_objectives": {"AO4": {"threads": {}}}}}}
         with mock.patch.object(main, "extract_text_from_file", return_value="Mark scheme text"), \
              mock.patch.object(main, "extract_checked_scheme", return_value=extracted), \
@@ -295,6 +353,7 @@ class UploadValidationTests(unittest.TestCase):
         self.assertEqual([q["question_number"] for q in result["structured_scheme"]["questions"]], ["01"])
         self.assertEqual(list(result["thread_scheme"]["questions"]), ["01"])
         self.assertEqual(result["structured_scheme"]["skipped_questions"][0]["question_number"], "02")
+        self.assertEqual(result["structured_scheme"]["possibly_missing"][0]["name"], "Section C")
 
     def test_single_question_upload_fails_when_thread_description_fails(self):
         file = SimpleNamespace(file=BytesIO(b"PDF bytes"), filename="scheme.pdf")

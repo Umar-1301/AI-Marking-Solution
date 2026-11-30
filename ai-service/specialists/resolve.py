@@ -52,7 +52,9 @@ def _engine_block(specialist_result: dict, threads: dict) -> dict:
     """What the review screen needs, plus what calibration needs later.
     fine_score and scheme_key are internal -- the backend stores them but
     never sends them to a browser."""
-    level = _level_of_band(specialist_result["awarded_band"])
+    level = specialist_result.get("level")
+    if level is None:
+        level = _level_of_band(specialist_result["awarded_band"])
     return {
         "level": level,
         "mark": specialist_result["marks"],

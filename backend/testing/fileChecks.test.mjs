@@ -90,10 +90,10 @@ test('PDF page count limits and metadata stripping', async () => {
     const cleaned = await checkAndCleanFile({ fileName: 'scheme.pdf', mimeType: 'application/pdf', buffer: await pdf(2) })
     assert.equal(cleaned.mimeType, 'application/pdf')
     assert.equal((await PDFDocument.load(cleaned.buffer)).getAuthor(), '')
-    const atLimit = await checkAndCleanFile({ fileName: 'scheme.pdf', mimeType: 'application/pdf', buffer: await pdf(50) })
-    assert.equal((await PDFDocument.load(atLimit.buffer)).getPageCount(), 50)
-    await rejects(checkAndCleanFile({ fileName: 'scheme.pdf', mimeType: 'application/pdf', buffer: await pdf(51) }),
-        /PDF has 51 pages — maximum allowed is 50/)
+    const atLimit = await checkAndCleanFile({ fileName: 'scheme.pdf', mimeType: 'application/pdf', buffer: await pdf(150) })
+    assert.equal((await PDFDocument.load(atLimit.buffer)).getPageCount(), 150)
+    await rejects(checkAndCleanFile({ fileName: 'scheme.pdf', mimeType: 'application/pdf', buffer: await pdf(151) }),
+        /PDF has 151 pages — maximum allowed is 150/)
 })
 
 test('student uploads accept five pages and reject six or a false page count', async () => {
@@ -126,8 +126,8 @@ test('an encrypted PDF with no opening password enters the original PDF checks',
 test('encrypted PDFs still obey the page limit', async () => {
     await rejects(checkAndCleanFile({
         fileName: 'scheme.pdf', mimeType: 'application/pdf',
-        buffer: await encryptedPdf({ pages: 51 }),
-    }), /PDF has 51 pages — maximum allowed is 50/)
+        buffer: await encryptedPdf({ pages: 151 }),
+    }), /PDF has 151 pages — maximum allowed is 150/)
 })
 
 test('a PDF requiring an opening password is rejected', async () => {

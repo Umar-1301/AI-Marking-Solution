@@ -65,6 +65,7 @@ export default {
     // until it has been tested end to end.
     TEACHER_REVIEW_ENABLED: process.env.TEACHER_REVIEW_ENABLED === 'true',
     MAX_FILE_SIZE_MB: 5,
-    MAX_PDF_PAGES: 50,
+    // Mark scheme uploads; student work has its own five-page check.
+    MAX_PDF_PAGES: 150,
     ALLOWED_MIME_TYPES: ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif', 'application/pdf'],
 }

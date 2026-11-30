@@ -15,6 +15,7 @@ from llm_service import generate_thread_specialist_response, generate_idea_speci
 from specialists.calibration import calibration_for, combine_calibrated, fine_score, scheme_key_for
 from specialists.combine import combine_specialist_results, mark_for_level, vote_levels
 from specialists.parallel import run_each
+from validation.band_levels import is_level_scale
 
 from specialists.consistency import (
     generate_judgement_specialist_response_consistent,
@@ -88,7 +89,7 @@ def general_engine_ao(question_extraction: dict) -> tuple[str, dict] | None:
         return None
     ao_key, ao_data = next(iter(aos.items()))
     threads = ao_data.get("threads") or {}
-    if not threads or not ao_data.get("band_marks"):
+    if not threads or not is_level_scale(ao_data.get("band_marks")):
         return None
     for thread in threads.values():
         levels = thread.get("levels") or []
@@ -259,6 +260,7 @@ def _mark_ao_general(
             calibration=calibration,
         )
         result.update({
+            "level": calibrated["overall_level"],
             "awarded_band": calibrated["band"],
             "marks": calibrated["marks"],
             "fine_score": calibrated["fine_score"],
@@ -291,6 +293,7 @@ def _result(ao, combined, per_thread_results, prompt_tokens, completion_tokens) 
     awarded = mark_for_level(combined["overall_level"], ao["band_marks"])
     return {
         "ao": ao["ao"],
+        "level": combined["overall_level"],
         "awarded_band": awarded["band"],
         "marks": awarded["marks"],
         "max_marks": ao["marks_available"],

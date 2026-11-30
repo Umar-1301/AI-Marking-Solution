@@ -78,6 +78,8 @@ test('levelsFor keeps a scheme\'s own 0 band rather than adding another', () => 
         assert.deepEqual(levelsFor(bands([zero, '0'], ['Level 1', '1-3'], ['Level 2', '4-6'])), [NO_CREDIT, { level: 1, min: 1, max: 3 }, { level: 2, min: 4, max: 6 }])
     }
     assert.deepEqual(levelsFor(bands(['Band 1', '1-6'], ['Band 2', '7-12'])).map(l => l.level), [0, 1, 2])
+    assert.deepEqual(levelsFor(bands(['Level 0', 'No marks'], ['Level 1Basic', '1-3'], ['Level 2Clear', '4-6'])),
+        [NO_CREDIT, { level: 1, min: 1, max: 3 }, { level: 2, min: 4, max: 6 }])
 })
 
 test('levelsFor refuses multi-AO, points-based and unparseable schemes', () => {
