@@ -1,22 +1,9 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { getClasses, getLessons, createLesson, reuseMarkScheme } from '../services/api'
-
-const PROGRESS = {
-  security_pass:  10,
-  ai_dispatched:  10,
-  ocr_file_type:  10,
-  ocr_pages:      60,
-  done:           10,
-}
-
-const PROGRESS_LABELS = {
-  security_pass:  'Security checks passed…',
-  ai_dispatched:  'Sending to OCR model…',
-  ocr_file_type:  'Reading mark scheme…',
-  ocr_page:       'Extracting page {index} of {total}…',
-  done:           'Done',
-}
+import {
+  getClasses, getLessons, createMarkSchemeJob, queueMarkSchemeJob,
+  getMarkSchemeJob, uploadToBlob, reuseMarkScheme,
+} from '../services/api'
 
 const ChevronIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -28,13 +15,6 @@ const SchemeIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
     <polyline points="14 2 14 8 20 8" />
-  </svg>
-)
-
-const SessionIcon = () => (
-  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M9 11l3 3L22 4" />
-    <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
   </svg>
 )
 
@@ -69,19 +49,25 @@ function Home() {
   const [markScheme, setMarkScheme]         = useState(null)
   const [lessons, setLessons]               = useState([])
   const [selectedLesson, setSelectedLesson] = useState(null)
+  const [previousSchemesOpen, setPreviousSchemesOpen] = useState(false)
   const [panel1Open, setPanel1Open]         = useState(false)
-  const [panel2Open, setPanel2Open]         = useState(false)
   const [loading, setLoading]               = useState(false)
   const [progress, setProgress]             = useState(0)
   const [progressLabel, setProgressLabel]   = useState('')
   const [error, setError]                   = useState(null)
+  const [classesLoadError, setClassesLoadError] = useState(null)
+  const [lessonsLoadError, setLessonsLoadError] = useState(null)
+  const [activeJobId, setActiveJobId] = useState(() => sessionStorage.getItem('markSchemeJobId'))
   const fileInputRef = useRef(null)
   const navigate = useNavigate()
 
   useEffect(() => {
-    getClasses().then(setClasses).catch(() => {})
-    getLessons().then(setLessons).catch(() => {})
+    getClasses().then(setClasses).catch(err => setClassesLoadError(err.message))
+    getLessons().then(setLessons).catch(err => setLessonsLoadError(err.message))
   }, [])
+
+  const sessionExpired = [classesLoadError, lessonsLoadError]
+    .some(message => /authentication required|invalid or expired token/i.test(message ?? ''))
 
   const handleFileChange = (e) => {
     const file = e.target.files[0] ?? null
@@ -90,52 +76,68 @@ function Home() {
     setError(null)
   }
 
-  const handleSelectLesson = (lesson) => {
-    setSelectedLesson(prev => prev?.id === lesson.id ? null : lesson)
+  const handleSelectLesson = (lesson, toggle = true) => {
+    setSelectedLesson(prev => toggle && prev?.id === lesson.id ? null : lesson)
     setMarkScheme(null)
     if (fileInputRef.current) fileInputRef.current.value = ''
     setError(null)
   }
 
-  const handleProgressEvent = (event, totalPagesRef) => {
-    if (event.type === 'security_pass') {
-      setProgress(PROGRESS.security_pass)
-      setProgressLabel(PROGRESS_LABELS.security_pass)
-    } else if (event.type === 'ai_dispatched') {
-      setProgress(PROGRESS.security_pass + PROGRESS.ai_dispatched)
-      setProgressLabel(PROGRESS_LABELS.ai_dispatched)
-    } else if (event.type === 'ocr_file_type') {
-      totalPagesRef.current = event.pageCount || 1
-      setProgress(PROGRESS.security_pass + PROGRESS.ai_dispatched + PROGRESS.ocr_file_type)
-      setProgressLabel(PROGRESS_LABELS.ocr_file_type)
-    } else if (event.type === 'ocr_page') {
-      const base  = PROGRESS.security_pass + PROGRESS.ai_dispatched + PROGRESS.ocr_file_type
-      const total = totalPagesRef.current || event.totalPages || 1
-      const ratio = event.index / total
-      setProgress(Math.min(base + PROGRESS.ocr_pages * ratio, 90))
-      setProgressLabel(
-        PROGRESS_LABELS.ocr_page.replace('{index}', event.index).replace('{total}', total)
-      )
-    } else if (event.type === 'done') {
-      setProgress(100)
-      setProgressLabel(PROGRESS_LABELS.done)
+  useEffect(() => {
+    if (!activeJobId) return
+    let cancelled = false
+    let timerId
+    setLoading(true)
+
+    const poll = async () => {
+      try {
+        const job = await getMarkSchemeJob(activeJobId)
+        if (cancelled) return
+        if (job.status === 'complete') {
+          sessionStorage.removeItem('markSchemeJobId')
+          setActiveJobId(null)
+          setProgress(100)
+          // Every lesson goes through the picker, even single-question
+          // papers: the teacher confirms the question wording before marking.
+          navigate(`/select-question/${job.lessonId}`)
+          return
+        }
+        if (job.status === 'failed') {
+          sessionStorage.removeItem('markSchemeJobId')
+          setActiveJobId(null)
+          setLoading(false)
+          setError(job.error || 'Mark scheme processing failed')
+          return
+        }
+        setProgress(job.status === 'ocr' ? 70 : job.status === 'processing' ? 45 : 25)
+        setProgressLabel(
+          job.status === 'ocr' ? 'Reading mark scheme…'
+            : job.status === 'processing' ? 'Processing mark scheme…'
+              : 'Queued for processing…'
+        )
+      } catch {
+        if (cancelled) return
+        // Keep the last known state and retry a transient status failure.
+      }
+      timerId = window.setTimeout(poll, 2000)
     }
-  }
+
+    poll()
+    return () => { cancelled = true; window.clearTimeout(timerId) }
+  }, [activeJobId, navigate])
 
   const handleBeginMarking = async () => {
+    if (loading || activeJobId) return
     if (!selectedClassId)                   return setError('Please select a class before continuing.')
     if (!markScheme && !selectedLesson)     return setError('Please upload a mark scheme or select a previous one.')
-
     if (selectedLesson) {
       setLoading(true)
       setError(null)
       try {
         const result = await reuseMarkScheme(selectedLesson.id, selectedClassId)
-        if (result.has_multiple_questions) {
-          navigate(`/select-question/${result.id}`)
-        } else {
-          navigate(`/student-marking/${result.id}`)
-        }
+        // Every lesson goes through the picker, even single-question papers:
+        // the teacher has to confirm the question wording before marking.
+        navigate(`/select-question/${result.id}`)
       } catch (err) {
         setError(err.message)
       } finally {
@@ -147,21 +149,18 @@ function Home() {
     setLoading(true)
     setError(null)
     setProgress(0)
-    setProgressLabel('Running security checks…')
+    setProgressLabel('Preparing mark scheme upload…')
 
-    const totalPagesRef = { current: 1 }
     try {
-      const result = await createLesson(
-        selectedClassId,
-        markScheme,
-        (event) => handleProgressEvent(event, totalPagesRef)
-      )
-
-      if (result.has_multiple_questions) {
-        navigate(`/select-question/${result.id}`)
-      } else {
-        navigate(`/student-marking/${result.id}`)
-      }
+      const { jobId, uploadUrl } = await createMarkSchemeJob(selectedClassId, markScheme)
+      setProgress(10)
+      setProgressLabel('Uploading mark scheme…')
+      await uploadToBlob(uploadUrl, markScheme)
+      setProgress(20)
+      setProgressLabel('Queueing mark scheme…')
+      await queueMarkSchemeJob(jobId)
+      sessionStorage.setItem('markSchemeJobId', jobId)
+      setActiveJobId(jobId)
     } catch (err) {
       setError(err.message)
       setLoading(false)
@@ -201,27 +200,6 @@ function Home() {
             ))}
           </SidebarNavItem>
 
-          <SidebarNavItem
-            icon={<SessionIcon />}
-            title="Previous marking sessions"
-            isOpen={panel2Open}
-            onToggle={() => setPanel2Open(o => !o)}
-            hasItems={lessons.length > 0}
-            emptyText="No marking sessions yet"
-          >
-            {lessons.map(l => (
-              <button
-                key={l.id}
-                type="button"
-                className="home-navitem-card"
-                onClick={() => navigate(`/student-feedback/${l.id}`)}
-              >
-                <span className="home-navitem-card-title">{l.lesson_title}</span>
-                <span className="home-navitem-card-sub">{l.class_name}</span>
-                <span className="home-navitem-card-date">{formatDate(l.created_at)}</span>
-              </button>
-            ))}
-          </SidebarNavItem>
         </aside>
 
         {/* ── Main pane — hero, action card, process strip ── */}
@@ -246,6 +224,14 @@ function Home() {
               </svg>
             </span>
           </div>
+
+          {(classesLoadError || lessonsLoadError) && (
+            <p className="home-mobile-load-error" role="alert">
+              {sessionExpired
+                ? 'Your sign-in has expired. Sign out and sign in again to load your classes and mark schemes.'
+                : 'Could not load your classes or mark schemes. Please refresh and try again.'}
+            </p>
+          )}
 
           <div className="home-field">
             <label className="home-field-label">
@@ -337,6 +323,43 @@ function Home() {
                 </button>
               </div>
             )}
+          </div>
+
+          <div className="home-previous-schemes-mobile">
+            <button
+              type="button"
+              className="home-previous-schemes-toggle"
+              aria-expanded={previousSchemesOpen}
+              aria-controls="home-previous-schemes-options"
+              onClick={() => setPreviousSchemesOpen(open => !open)}
+            >
+              <span>or pick a previous mark scheme</span>
+              <ChevronIcon />
+            </button>
+            <div
+              id="home-previous-schemes-options"
+              className="home-previous-schemes-options"
+              data-open={previousSchemesOpen}
+              inert={!previousSchemesOpen}
+            >
+              <div className="home-previous-schemes-list">
+                {lessons.length > 0 ? lessons.map(lesson => (
+                  <button
+                    key={lesson.id}
+                    type="button"
+                    className={`home-navitem-card${selectedLesson?.id === lesson.id ? ' is-selected' : ''}`}
+                    onClick={() => {
+                      handleSelectLesson(lesson, false)
+                      setPreviousSchemesOpen(false)
+                    }}
+                  >
+                    <span className="home-navitem-card-title">{lesson.lesson_title}</span>
+                    <span className="home-navitem-card-sub">{lesson.class_name}</span>
+                    <span className="home-navitem-card-date">{formatDate(lesson.created_at)}</span>
+                  </button>
+                )) : <p className="home-previous-schemes-empty">No previous mark schemes yet</p>}
+              </div>
+            </div>
           </div>
 
           <div className="home-encryption-hint">

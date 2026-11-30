@@ -1,5 +1,17 @@
 import sql from 'mssql'
 import config from '../config/index.js'
+import {
+    MARK_SCHEME_LEASE_SECONDS,
+    MARK_SCHEME_MAX_CONCURRENT,
+    MARK_SCHEME_OCR_STARTS_PER_MINUTE,
+    MARK_SCHEME_MAX_ATTEMPTS,
+    MARK_SCHEME_RECOVERY_RESEND_SECONDS,
+} from '../config/markSchemeProcessing.js'
+import {
+    STUDENT_MARKING_MAX_ATTEMPTS,
+    STUDENT_MARKING_RECOVERY_RESEND_SECONDS,
+    STUDENT_OCR_RETRY_ENABLED,
+} from '../config/studentMarkingProcessing.js'
 
 // Azure SQL connection pool. Authentication uses Entra ID through
 // DefaultAzureCredential by default: the Container App's managed identity in
@@ -132,18 +144,52 @@ export const teacherDb = {
 
 // Lessons are always joined through their class so teacher ownership remains
 // part of the database predicate, not a frontend assumption.
-const SQL_LIST_LESSONS = `
-    SELECT l.id, l.lesson_title, l.class_id, l.created_at, c.class_name
+const SQL_LESSON_SESSION_SELECT = `
+    SELECT l.id, l.lesson_title, l.class_id, l.created_at, c.class_name,
+           l.session_submitted_at,
+           CASE WHEN EXISTS (
+             SELECT 1 FROM dbo.teacher_ocr AS t
+             WHERE t.lesson_id = l.id AND NULLIF(LTRIM(RTRIM(t.confirmed_question_text)), N'') IS NOT NULL
+           ) THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END AS question_confirmed,
+           COALESCE(uploads.upload_count, 0) AS upload_count,
+           COALESCE(jobs.job_count, 0) AS submitted_count,
+           COALESCE(jobs.complete_count, 0) AS complete_count,
+           CASE
+             WHEN l.session_submitted_at IS NULL THEN N'upload_needed'
+             WHEN COALESCE(jobs.failed_count, 0) > 0 THEN N'needs_attention'
+             WHEN COALESCE(jobs.active_count, 0) > 0 THEN N'processing'
+             WHEN COALESCE(jobs.job_count, 0) > 0 OR EXISTS (
+                 SELECT 1 FROM dbo.marking_results AS r WHERE r.lesson_id = l.id
+             ) THEN N'feedback_ready'
+             ELSE N'processing'
+           END AS session_status
     FROM dbo.lessons AS l
     JOIN dbo.classes AS c ON l.class_id = c.id
+    OUTER APPLY (
+        SELECT COUNT(*) AS upload_count FROM dbo.lesson_uploads AS u WHERE u.lesson_id = l.id
+    ) AS uploads
+    OUTER APPLY (
+        SELECT COUNT(*) AS job_count,
+               SUM(CASE WHEN latest.status = N'complete' THEN 1 ELSE 0 END) AS complete_count,
+               SUM(CASE WHEN latest.status = N'failed' THEN 1 ELSE 0 END) AS failed_count,
+               SUM(CASE WHEN latest.status NOT IN (N'complete', N'failed') THEN 1 ELSE 0 END) AS active_count
+        FROM (
+            SELECT j.status, ROW_NUMBER() OVER (
+                PARTITION BY j.student_id ORDER BY j.queued_at DESC, j.job_id DESC
+            ) AS rn
+            FROM dbo.marking_jobs AS j WHERE j.lesson_id = l.id
+        ) AS latest WHERE latest.rn = 1
+    ) AS jobs
+`
+
+const SQL_LIST_LESSONS = `
+    ${SQL_LESSON_SESSION_SELECT}
     WHERE c.teacher_id = @teacherId
     ORDER BY l.created_at DESC
 `
 
 const SQL_FIND_LESSON = `
-    SELECT l.id, l.lesson_title, l.class_id, c.class_name
-    FROM dbo.lessons AS l
-    JOIN dbo.classes AS c ON l.class_id = c.id
+    ${SQL_LESSON_SESSION_SELECT}
     WHERE l.id = @lessonId AND c.teacher_id = @teacherId
 `
 
@@ -158,7 +204,7 @@ const SQL_LESSON_CLASS_CHECK = `
 // (GET /:id/ocr, GET /:id/questions) rather than each running its own query.
 const SQL_LESSON_OCR_TEXT = `
     SELECT t.ocr_text, t.structured_scheme, t.thread_extraction,
-           t.selected_question_index
+           t.selected_question_index, t.confirmed_question_text
     FROM dbo.teacher_ocr AS t
     JOIN dbo.lessons AS l ON t.lesson_id = l.id
     JOIN dbo.classes AS c ON l.class_id = c.id
@@ -196,6 +242,52 @@ export const lessonDb = {
             intParam('teacherId', teacherId),
         ])).recordset[0],
 
+    // Lock the lesson while accepting a submission. A repeated request can
+    // return its existing jobs, while a failed student's job can be retried.
+    submitUploads: async (lessonId, teacherId, studentIds) => inTransaction(async transaction => {
+        const lesson = (await exec(transaction, `
+            SELECT l.session_submitted_at
+            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset[0]
+        if (!lesson) throw Object.assign(new Error('Session not found'), { status: 404 })
+
+        const selected = (await exec(transaction, `
+            WITH latest AS (
+                SELECT j.student_id, j.status,
+                       CONVERT(NVARCHAR(36), j.job_id) AS job_id,
+                       ROW_NUMBER() OVER (PARTITION BY j.student_id ORDER BY j.queued_at DESC, j.job_id DESC) AS rn
+                FROM dbo.marking_jobs AS j WHERE j.lesson_id = @lessonId
+            )
+            SELECT ids.student_id, u.blob_name, latest.status, latest.job_id
+            FROM OPENJSON(@studentIds) WITH (student_id INT '$') AS ids
+            LEFT JOIN dbo.students AS s ON s.id = ids.student_id
+            LEFT JOIN dbo.lessons AS l ON l.id = @lessonId AND l.class_id = s.class_id
+            LEFT JOIN dbo.lesson_uploads AS u ON u.lesson_id = l.id AND u.student_id = ids.student_id
+            LEFT JOIN latest ON latest.student_id = ids.student_id AND latest.rn = 1
+        `, [intParam('lessonId', lessonId), textParam('studentIds', 4000, JSON.stringify(studentIds))])).recordset
+        const missing = selected.find(row => !row.blob_name)
+        if (missing) throw Object.assign(new Error(`Student ${missing.student_id} has no saved upload`),
+            { status: 400, studentId: missing.student_id })
+
+        if (lesson.session_submitted_at) {
+            if (selected.every(row => row.job_id && row.status !== 'failed')) {
+                return { jobs: selected.map(row => ({ job_id: row.job_id, student_id: row.student_id })), created: false }
+            }
+            if (selected.some(row => row.status !== 'failed')) {
+                throw Object.assign(new Error('Only failed student work can be resubmitted'), { status: 409 })
+            }
+        } else {
+            await exec(transaction, `
+                UPDATE dbo.lessons SET session_submitted_at = SYSUTCDATETIME()
+                WHERE id = @lessonId AND session_submitted_at IS NULL
+            `, [intParam('lessonId', lessonId)])
+        }
+        const jobs = await markingJobDb.createQueuedBulk(teacherId, lessonId, studentIds, transaction)
+        return { jobs, created: true }
+    }),
+
     getOcrText: async (lessonId, teacherId, e = pool) =>
         (await exec(e, SQL_LESSON_OCR_TEXT, [
             intParam('lessonId', lessonId),
@@ -208,19 +300,21 @@ export const lessonDb = {
             intParam('teacherId', teacherId),
         ])).recordset[0],
 
-    // Saves which question index the teacher selected for a multi-question paper.
-    // Ownership enforced via the same lessons -> classes -> teacher_id join used
+    // Saves which question the teacher selected and the question wording they
+    // confirmed for it. Ownership enforced via the same lessons -> classes -> teacher_id join used
     // everywhere else in this file, not just trusted from the request.
-    updateSelectedQuestion: async (lessonId, teacherId, index, e = pool) =>
+    updateSelectedQuestion: async (lessonId, teacherId, index, questionText, e = pool) =>
         exec(e, `
             UPDATE t
-            SET t.selected_question_index = @index
+            SET t.selected_question_index = @index,
+                t.confirmed_question_text = @questionText
             FROM dbo.teacher_ocr AS t
             JOIN dbo.lessons AS l ON t.lesson_id = l.id
             JOIN dbo.classes AS c ON l.class_id = c.id
             WHERE l.id = @lessonId AND c.teacher_id = @teacherId
         `, [
             intParam('index', index),
+            textParam('questionText', 2000, questionText),
             intParam('lessonId', lessonId),
             intParam('teacherId', teacherId),
         ]),
@@ -235,9 +329,12 @@ export const lessonDb = {
         mimeType,
         ocrText,
         structuredScheme,
-        threadExtraction
-    ) =>
-        inTransaction(async (transaction) => {
+        threadExtraction,
+        executor = null,
+        { jobId = null, attemptId = null } = {}
+    ) => {
+        const jobContext = jobId ? `job=${jobId}, attempt=${attemptId ?? '-'}, ` : ''
+        const work = async (transaction) => {
             const lesson = (await exec(transaction, `
                 INSERT INTO dbo.lessons (
                     lesson_title,
@@ -276,7 +373,7 @@ export const lessonDb = {
             ])).recordset[0]
 
             console.log(
-                `[THREAD EXTRACTION][BACKEND] 4/5 Inserting thread extraction into teacher_ocr — ocr_id=${ocr.id}, characters=${(threadExtraction ?? '').length}`
+                `[THREAD EXTRACTION][BACKEND] 4/5 Inserting thread extraction into teacher_ocr — ${jobContext}ocr_id=${ocr.id}, characters=${(threadExtraction ?? '').length}`
             )
 
             const storedThreadExtraction = (await exec(transaction, `
@@ -290,7 +387,7 @@ export const lessonDb = {
             ])).recordset[0]
 
             console.log(
-                `[THREAD EXTRACTION][BACKEND] 5/5 SQL readback confirmed — ocr_id=${ocr.id}, stored_bytes=${storedThreadExtraction?.thread_extraction_bytes ?? 0}`
+                `[THREAD EXTRACTION][BACKEND] 5/5 SQL readback confirmed — ${jobContext}ocr_id=${ocr.id}, stored_bytes=${storedThreadExtraction?.thread_extraction_bytes ?? 0}`
             )
 
             await exec(transaction, `
@@ -303,7 +400,106 @@ export const lessonDb = {
             ])
 
             return lesson.id
-        }),
+        }
+        return executor ? work(executor) : inTransaction(work)
+    },
+}
+
+export const lessonUploadDb = {
+    listForLesson: async (lessonId, teacherId, e = pool) =>
+        (await exec(e, `
+            SELECT u.student_id, u.file_name, u.page_count, u.uploaded_at
+            FROM dbo.lesson_uploads AS u
+            JOIN dbo.lessons AS l ON l.id = u.lesson_id
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE u.lesson_id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset,
+
+    save: async (lessonId, studentId, teacherId, upload) => inTransaction(async transaction => {
+        const row = (await exec(transaction, `
+            SELECT l.session_submitted_at, s.id AS student_id,
+                   (SELECT TOP (1) j.status FROM dbo.marking_jobs AS j
+                    WHERE j.lesson_id = l.id AND j.student_id = @studentId
+                    ORDER BY j.queued_at DESC, j.job_id DESC) AS latest_status
+            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            LEFT JOIN dbo.students AS s ON s.class_id = l.class_id AND s.id = @studentId
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            intParam('teacherId', teacherId)])).recordset[0]
+        if (!row || !row.student_id) throw Object.assign(new Error('Student not found in this session'), { status: 404 })
+        if (row.session_submitted_at && row.latest_status !== 'failed') {
+            throw Object.assign(new Error('This session has already been submitted'), { status: 409 })
+        }
+        const previous = (await exec(transaction, `
+            SELECT blob_name FROM dbo.lesson_uploads WITH (UPDLOCK, HOLDLOCK)
+            WHERE lesson_id = @lessonId AND student_id = @studentId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])).recordset[0]
+        await exec(transaction, `
+            UPDATE dbo.lesson_uploads
+            SET blob_name = @blobName, file_name = @fileName,
+                mime_type = @mimeType, size_bytes = @sizeBytes,
+                page_count = @pageCount, uploaded_at = SYSUTCDATETIME()
+            WHERE lesson_id = @lessonId AND student_id = @studentId;
+            IF @@ROWCOUNT = 0
+                INSERT INTO dbo.lesson_uploads
+                    (lesson_id, student_id, blob_name, file_name, mime_type, size_bytes, page_count)
+                VALUES (@lessonId, @studentId, @blobName, @fileName, @mimeType, @sizeBytes, @pageCount);
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            textParam('blobName', 300, upload.blobName),
+            textParam('fileName', 255, upload.fileName),
+            textParam('mimeType', 100, upload.mimeType),
+            intParam('sizeBytes', upload.sizeBytes), intParam('pageCount', upload.pageCount)])
+        return previous?.blob_name ?? null
+    }),
+
+    // The phone camera reopens a student's saved pages. Ownership is the
+    // lesson → class → teacher join, and the student must belong to the
+    // lesson's class; the blob name only ever comes from this row.
+    findForStudent: async (lessonId, studentId, teacherId, e = pool) =>
+        (await exec(e, `
+            SELECT u.blob_name, u.mime_type, u.size_bytes
+            FROM dbo.lesson_uploads AS u
+            JOIN dbo.lessons AS l ON l.id = u.lesson_id
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            JOIN dbo.students AS s ON s.id = u.student_id AND s.class_id = l.class_id
+            WHERE u.lesson_id = @lessonId AND u.student_id = @studentId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            intParam('teacherId', teacherId)])).recordset[0],
+
+    // Removes a student's saved work when the teacher deletes every page in
+    // the camera and submits. Same ownership and submitted-session rules as
+    // save(). The Blob is deleted while the lesson row is locked, before the
+    // receipt is removed. If Blob Storage rejects deletion, the transaction
+    // rolls back so the receipt remains available for a retry.
+    remove: async (lessonId, studentId, teacherId, deleteBlob) => inTransaction(async transaction => {
+        const row = (await exec(transaction, `
+            SELECT l.session_submitted_at, s.id AS student_id,
+                   (SELECT TOP (1) j.status FROM dbo.marking_jobs AS j
+                    WHERE j.lesson_id = l.id AND j.student_id = @studentId
+                    ORDER BY j.queued_at DESC, j.job_id DESC) AS latest_status
+            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            LEFT JOIN dbo.students AS s ON s.class_id = l.class_id AND s.id = @studentId
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId),
+            intParam('teacherId', teacherId)])).recordset[0]
+        if (!row || !row.student_id) throw Object.assign(new Error('Student not found in this session'), { status: 404 })
+        if (row.session_submitted_at && row.latest_status !== 'failed') {
+            throw Object.assign(new Error('This session has already been submitted'), { status: 409 })
+        }
+        const upload = (await exec(transaction, `
+            SELECT blob_name FROM dbo.lesson_uploads WITH (UPDLOCK, HOLDLOCK)
+            WHERE lesson_id = @lessonId AND student_id = @studentId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])).recordset[0]
+        if (!upload) return false
+        await deleteBlob(upload.blob_name)
+        const result = await exec(transaction, `
+            DELETE FROM dbo.lesson_uploads
+            WHERE lesson_id = @lessonId AND student_id = @studentId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])
+        return result.rowsAffected[0] > 0
+    }),
 }
 
 // Least-privilege application accessor for a student's marked work.
@@ -453,16 +649,43 @@ export const markingDb = {
 // job before publishing it, then exposes the worker-owned status through an
 // ownership-scoped read route.
 export const markingJobDb = {
+    // One statement makes every selected student visible to batch planning at
+    // the same time. Recovery can publish rows if the HTTP publisher stops.
+    createQueuedBulk: async (teacherId, lessonId, studentIds, e = pool) =>
+        (await exec(e, `
+            INSERT INTO dbo.marking_jobs
+                (teacher_id, lesson_id, student_id, status, recovery_due_at)
+            OUTPUT CONVERT(NVARCHAR(36), INSERTED.job_id) AS job_id,
+                   INSERTED.student_id
+            SELECT @teacherId, @lessonId, ids.student_id, N'queued', SYSUTCDATETIME()
+            FROM OPENJSON(@studentIds) WITH (student_id INT '$') AS ids
+        `, [
+            intParam('teacherId', teacherId),
+            intParam('lessonId', lessonId),
+            textParam('studentIds', 4000, JSON.stringify(studentIds)),
+        ])).recordset,
+
     createQueued: async (teacherId, lessonId, studentId, e = pool) =>
         (await exec(e, `
-            INSERT INTO dbo.marking_jobs (teacher_id, lesson_id, student_id, status)
+            INSERT INTO dbo.marking_jobs
+                (teacher_id, lesson_id, student_id, status, recovery_due_at)
             OUTPUT CONVERT(NVARCHAR(36), INSERTED.job_id) AS job_id
-            VALUES (@teacherId, @lessonId, @studentId, N'queued')
+            VALUES (@teacherId, @lessonId, @studentId, N'queued',
+                    DATEADD(SECOND, 60, SYSUTCDATETIME()))
         `, [
             intParam('teacherId', teacherId),
             intParam('lessonId', lessonId),
             intParam('studentId', studentId),
         ])).recordset[0],
+
+    markPublished: async (jobId, attemptCount = 0) =>
+        exec(pool, `
+            UPDATE dbo.marking_jobs
+            SET recovery_due_at = NULL, recovery_enqueued_at = NULL,
+                updated_at = SYSUTCDATETIME()
+            WHERE job_id = @jobId AND status = N'queued'
+              AND attempt_count = @attemptCount
+        `, [uuidParam('jobId', jobId), intParam('attemptCount', attemptCount)]),
 
     // If queue publication fails, remove the not-yet-published row so SQL
     // does not claim that work is queued when Service Bus never accepted it.
@@ -479,6 +702,9 @@ export const markingJobDb = {
                     mj.job_id,
                     mj.student_id,
                     mj.status,
+                    mj.attempt_count,
+                    mj.marking_attempt_count,
+                    mj.error_message,
                     mj.queued_at,
                     mj.processing_at,
                     mj.marking_at,
@@ -498,6 +724,9 @@ export const markingJobDb = {
                 CONVERT(NVARCHAR(36), job_id) AS job_id,
                 student_id,
                 status,
+                attempt_count,
+                marking_attempt_count,
+                error_message,
                 queued_at,
                 processing_at,
                 marking_at,
@@ -508,6 +737,357 @@ export const markingJobDb = {
             intParam('lessonId', lessonId),
             intParam('teacherId', teacherId),
         ])).recordset,
+
+    recoverExpiredAttempts: async () =>
+        exec(pool, `
+            ${STUDENT_OCR_RETRY_ENABLED ? `
+            UPDATE tries
+            SET outcome = N'interrupted', finished_at = SYSUTCDATETIME()
+            FROM dbo.marking_ocr_tries AS tries
+            JOIN dbo.marking_jobs AS jobs ON jobs.try_id = tries.try_id
+            WHERE jobs.status = N'processing'
+              AND tries.outcome = N'processing'
+              AND (jobs.lease_expires_at <= SYSUTCDATETIME()
+                   OR jobs.attempt_deadline_at <= SYSUTCDATETIME());
+            ` : ''}
+            UPDATE dbo.marking_jobs
+            SET status = CASE WHEN attempt_count >= @maxAttempts THEN N'failed' ELSE N'queued' END,
+                owner_id = NULL, attempt_id = NULL, lease_expires_at = NULL,
+                recovery_due_at = CASE WHEN attempt_count >= @maxAttempts
+                    THEN NULL ELSE SYSUTCDATETIME() END,
+                recovery_enqueued_at = NULL,
+                error_message = N'Previous student marking attempt stopped responding',
+                updated_at = SYSUTCDATETIME()
+            WHERE (status = N'processing'
+                   OR (status = N'marking' AND ocr_id IS NULL))
+              AND (lease_expires_at <= SYSUTCDATETIME()
+                   OR attempt_deadline_at <= SYSUTCDATETIME())
+        `, [intParam('maxAttempts', STUDENT_MARKING_MAX_ATTEMPTS)]),
+
+    failExhaustedQueued: async () =>
+        exec(pool, `
+            UPDATE dbo.marking_jobs
+            SET status = N'failed', recovery_due_at = NULL,
+                error_message = N'Student marking failed after maximum attempts',
+                updated_at = SYSUTCDATETIME()
+            WHERE status = N'queued' AND attempt_count >= @maxAttempts
+        `, [intParam('maxAttempts', STUDENT_MARKING_MAX_ATTEMPTS)]),
+
+    reserveRecoveryJobs: async () =>
+        (await exec(pool, `
+            UPDATE TOP (25) dbo.marking_jobs
+            SET recovery_enqueued_at = SYSUTCDATETIME(),
+                updated_at = SYSUTCDATETIME()
+            OUTPUT CONVERT(NVARCHAR(36), INSERTED.job_id) AS job_id,
+                   INSERTED.teacher_id, INSERTED.lesson_id, INSERTED.student_id,
+                   INSERTED.attempt_count
+                   ${STUDENT_OCR_RETRY_ENABLED ? ', INSERTED.ocr_retry_pending' : ''}
+            WHERE status = N'queued' AND recovery_due_at <= SYSUTCDATETIME()
+              AND attempt_count < @maxAttempts
+              AND (recovery_enqueued_at IS NULL OR recovery_enqueued_at <=
+                   DATEADD(SECOND, -@resendSeconds, SYSUTCDATETIME()))
+        `, [intParam('maxAttempts', STUDENT_MARKING_MAX_ATTEMPTS),
+            intParam('resendSeconds', STUDENT_MARKING_RECOVERY_RESEND_SECONDS)])).recordset,
+}
+
+export const markSchemeJobDb = {
+    createPending: async (teacherId, classId, fileName, mimeType) =>
+        (await exec(pool, `
+            INSERT INTO dbo.mark_scheme_jobs (teacher_id, class_id, file_name, mime_type)
+            OUTPUT CONVERT(NVARCHAR(36), INSERTED.job_id) AS job_id
+            SELECT @teacherId, c.id, @fileName, @mimeType
+            FROM dbo.classes AS c
+            WHERE c.id = @classId AND c.teacher_id = @teacherId
+        `, [
+            intParam('teacherId', teacherId),
+            intParam('classId', classId),
+            textParam('fileName', 255, fileName),
+            textParam('mimeType', 100, mimeType),
+        ])).recordset[0],
+
+    setBlobName: async (jobId, teacherId, blobName) =>
+        exec(pool, `
+            UPDATE dbo.mark_scheme_jobs SET blob_name = @blobName, updated_at = SYSUTCDATETIME()
+            WHERE job_id = @jobId AND teacher_id = @teacherId AND status = N'awaiting_upload'
+        `, [
+            uuidParam('jobId', jobId), intParam('teacherId', teacherId),
+            textParam('blobName', 512, blobName),
+        ]),
+
+    findOwned: async (jobId, teacherId) =>
+        (await exec(pool, `
+            SELECT CONVERT(NVARCHAR(36), j.job_id) AS job_id, j.teacher_id, j.class_id,
+                   j.blob_name, j.blob_etag, j.file_name, j.mime_type, j.status,
+                   j.lesson_id, j.has_multiple_questions, j.error_message,
+                   j.created_at, j.queued_at, j.processing_at, j.ocr_at, j.completed_at
+            FROM dbo.mark_scheme_jobs AS j
+            JOIN dbo.classes AS c ON c.id = j.class_id
+            WHERE j.job_id = @jobId AND j.teacher_id = @teacherId
+              AND c.teacher_id = @teacherId
+        `, [uuidParam('jobId', jobId), intParam('teacherId', teacherId)])).recordset[0],
+
+    markQueued: async (jobId, teacherId, etag) =>
+        (await exec(pool, `
+            UPDATE dbo.mark_scheme_jobs
+            SET status = N'queued', blob_etag = @etag,
+                queued_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
+                recovery_due_at = DATEADD(SECOND, @resendSeconds, SYSUTCDATETIME()),
+                recovery_enqueued_at = NULL
+            WHERE job_id = @jobId AND teacher_id = @teacherId
+              AND status = N'awaiting_upload' AND blob_name IS NOT NULL
+        `, [
+            uuidParam('jobId', jobId), intParam('teacherId', teacherId),
+            textParam('etag', 128, etag),
+            intParam('resendSeconds', MARK_SCHEME_RECOVERY_RESEND_SECONDS),
+        ])).rowsAffected[0] === 1,
+
+    restorePending: async (jobId, teacherId) =>
+        exec(pool, `
+            UPDATE dbo.mark_scheme_jobs
+            SET status = N'awaiting_upload', blob_etag = NULL,
+                queued_at = NULL, recovery_due_at = NULL,
+                recovery_enqueued_at = NULL, updated_at = SYSUTCDATETIME()
+            WHERE job_id = @jobId AND teacher_id = @teacherId AND status = N'queued'
+        `, [uuidParam('jobId', jobId), intParam('teacherId', teacherId)]),
+
+    claimProcessing: async (jobId, ownerId, attemptId) =>
+        inTransaction(async (transaction) => {
+            // Serialize slot allocation across all backend replicas. A SQL
+            // transaction lock prevents two replicas from both claiming the
+            // same remaining slot.
+            const allocationLock = (await exec(transaction, `
+                DECLARE @result INT;
+                EXEC @result = sys.sp_getapplock
+                    @Resource = N'mark-scheme-processing-slots',
+                    @LockMode = N'Exclusive',
+                    @LockOwner = N'Transaction',
+                    @LockTimeout = 10000;
+                SELECT @result AS result;
+            `)).recordset[0]?.result
+            if (typeof allocationLock !== 'number' || allocationLock < 0) {
+                throw new Error('Could not reserve mark scheme processing slot')
+            }
+
+            const active = (await exec(transaction, `
+                SELECT COUNT(*) AS total FROM dbo.mark_scheme_jobs
+                WHERE status IN (N'processing', N'ocr')
+                  AND lease_expires_at > SYSUTCDATETIME()
+            `)).recordset[0].total
+            if (active >= MARK_SCHEME_MAX_CONCURRENT) return undefined
+
+            return (await exec(transaction, `
+            UPDATE dbo.mark_scheme_jobs
+            SET status = N'processing', owner_id = @ownerId, attempt_id = @attemptId,
+                attempt_count = attempt_count + 1,
+                processing_at = SYSUTCDATETIME(), ocr_at = NULL,
+                heartbeat_at = SYSUTCDATETIME(),
+                lease_expires_at = DATEADD(SECOND, @leaseSeconds, SYSUTCDATETIME()),
+                attempt_deadline_at = DATEADD(SECOND, @leaseSeconds, SYSUTCDATETIME()),
+                recovery_due_at = NULL, recovery_enqueued_at = NULL,
+                error_message = NULL, updated_at = SYSUTCDATETIME()
+            OUTPUT INSERTED.teacher_id, INSERTED.class_id, INSERTED.blob_name,
+                   INSERTED.blob_etag, INSERTED.file_name, INSERTED.mime_type,
+                   INSERTED.attempt_count, INSERTED.attempt_deadline_at
+            WHERE job_id = @jobId AND status = N'queued'
+              AND attempt_count < @maxAttempts
+            `, [
+                uuidParam('jobId', jobId),
+                textParam('ownerId', 128, ownerId),
+                uuidParam('attemptId', attemptId),
+                intParam('leaseSeconds', MARK_SCHEME_LEASE_SECONDS),
+                intParam('maxAttempts', MARK_SCHEME_MAX_ATTEMPTS),
+            ])).recordset[0]
+        }),
+
+    getProcessingState: async (jobId) =>
+        (await exec(pool, `
+            SELECT status, attempt_count, lease_expires_at
+            FROM dbo.mark_scheme_jobs WHERE job_id = @jobId
+        `, [uuidParam('jobId', jobId)])).recordset[0],
+
+    heartbeat: async (jobId, attemptId) =>
+        (await exec(pool, `
+            UPDATE dbo.mark_scheme_jobs
+            SET heartbeat_at = SYSUTCDATETIME(),
+                lease_expires_at = DATEADD(SECOND, @leaseSeconds, SYSUTCDATETIME()),
+                updated_at = SYSUTCDATETIME()
+            WHERE job_id = @jobId AND attempt_id = @attemptId
+              AND status IN (N'processing', N'ocr')
+              AND lease_expires_at > SYSUTCDATETIME()
+              AND attempt_deadline_at > SYSUTCDATETIME()
+        `, [
+            uuidParam('jobId', jobId), uuidParam('attemptId', attemptId),
+            intParam('leaseSeconds', MARK_SCHEME_LEASE_SECONDS),
+        ])).rowsAffected[0] === 1,
+
+    markOcr: async (jobId, attemptId) =>
+        inTransaction(async (transaction) => {
+            // Reserve the provider quota immediately before the OCR request,
+            // after Blob download. This is a global rolling-minute gate.
+            const allocationLock = (await exec(transaction, `
+                DECLARE @result INT;
+                EXEC @result = sys.sp_getapplock
+                    @Resource = N'mark-scheme-processing-slots',
+                    @LockMode = N'Exclusive',
+                    @LockOwner = N'Transaction',
+                    @LockTimeout = 10000;
+                SELECT @result AS result;
+            `)).recordset[0]?.result
+            if (typeof allocationLock !== 'number' || allocationLock < 0) {
+                throw new Error('Could not reserve mark scheme OCR allowance')
+            }
+            const owned = (await exec(transaction, `
+                SELECT 1 AS owned FROM dbo.mark_scheme_jobs
+                WHERE job_id = @jobId AND attempt_id = @attemptId
+                  AND status = N'processing'
+                  AND lease_expires_at > SYSUTCDATETIME()
+                  AND attempt_deadline_at > SYSUTCDATETIME()
+            `, [uuidParam('jobId', jobId), uuidParam('attemptId', attemptId)])).recordset[0]
+            if (!owned) return false
+
+            await exec(transaction, `
+                DELETE FROM dbo.mark_scheme_ocr_admissions
+                WHERE started_at <= DATEADD(DAY, -1, SYSUTCDATETIME())
+            `)
+            const recentStarts = (await exec(transaction, `
+                SELECT COUNT(*) AS total FROM dbo.mark_scheme_ocr_admissions
+                WHERE started_at > DATEADD(SECOND, -60, SYSUTCDATETIME())
+            `)).recordset[0].total
+            if (recentStarts >= MARK_SCHEME_OCR_STARTS_PER_MINUTE) return 'rate_limited'
+
+            const admitted = (await exec(transaction, `
+                UPDATE dbo.mark_scheme_jobs
+                SET status = N'ocr', ocr_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME()
+                WHERE job_id = @jobId AND attempt_id = @attemptId
+                  AND status = N'processing'
+                  AND lease_expires_at > SYSUTCDATETIME()
+                  AND attempt_deadline_at > SYSUTCDATETIME()
+            `, [uuidParam('jobId', jobId), uuidParam('attemptId', attemptId)])).rowsAffected[0] === 1
+            if (!admitted) return false
+            await exec(transaction, `
+                INSERT INTO dbo.mark_scheme_ocr_admissions (attempt_id)
+                VALUES (@attemptId)
+            `, [uuidParam('attemptId', attemptId)])
+            return true
+        }),
+
+    // final: fail the job now instead of re-queueing it while attempts
+    // remain -- for a file the checks rejected, which no retry can fix.
+    finishAttemptWithError: async (jobId, attemptId, message, { final = false } = {}) =>
+        (await exec(pool, `
+            UPDATE dbo.mark_scheme_jobs
+            SET status = CASE WHEN attempt_count >= @maxAttempts OR @final = 1
+                    THEN N'failed' ELSE N'queued' END,
+                owner_id = NULL, attempt_id = NULL, lease_expires_at = NULL,
+                recovery_due_at = CASE WHEN attempt_count >= @maxAttempts OR @final = 1
+                    THEN NULL ELSE SYSUTCDATETIME() END,
+                recovery_enqueued_at = NULL,
+                error_message = @message, updated_at = SYSUTCDATETIME()
+            OUTPUT INSERTED.status
+            WHERE job_id = @jobId AND attempt_id = @attemptId
+              AND status IN (N'processing', N'ocr')
+        `, [
+            uuidParam('jobId', jobId), uuidParam('attemptId', attemptId),
+            textParam('message', 500, message),
+            intParam('maxAttempts', MARK_SCHEME_MAX_ATTEMPTS),
+            intParam('final', final ? 1 : 0),
+        ])).recordset[0]?.status,
+
+    recoverExpiredAttempts: async () =>
+        exec(pool, `
+            UPDATE dbo.mark_scheme_jobs
+            SET status = CASE WHEN attempt_count >= @maxAttempts THEN N'failed' ELSE N'queued' END,
+                owner_id = NULL, attempt_id = NULL, lease_expires_at = NULL,
+                recovery_due_at = CASE WHEN attempt_count >= @maxAttempts
+                    THEN NULL ELSE SYSUTCDATETIME() END,
+                recovery_enqueued_at = NULL,
+                error_message = N'Previous mark scheme attempt stopped responding',
+                updated_at = SYSUTCDATETIME()
+            WHERE status IN (N'processing', N'ocr')
+              AND lease_expires_at <= SYSUTCDATETIME()
+        `, [intParam('maxAttempts', MARK_SCHEME_MAX_ATTEMPTS)]),
+
+    failExhaustedQueued: async () =>
+        exec(pool, `
+            UPDATE dbo.mark_scheme_jobs
+            SET status = N'failed', recovery_due_at = NULL,
+                error_message = N'Mark scheme processing failed after maximum attempts',
+                updated_at = SYSUTCDATETIME()
+            WHERE status = N'queued' AND attempt_count >= @maxAttempts
+        `, [intParam('maxAttempts', MARK_SCHEME_MAX_ATTEMPTS)]),
+
+    reserveRecoveryJobs: async () =>
+        (await exec(pool, `
+            UPDATE TOP (25) dbo.mark_scheme_jobs
+            SET recovery_enqueued_at = SYSUTCDATETIME(),
+                updated_at = SYSUTCDATETIME()
+            OUTPUT CONVERT(NVARCHAR(36), INSERTED.job_id) AS job_id
+            WHERE status = N'queued' AND recovery_due_at <= SYSUTCDATETIME()
+              AND (recovery_enqueued_at IS NULL OR recovery_enqueued_at <=
+                   DATEADD(SECOND, -@resendSeconds, SYSUTCDATETIME()))
+        `, [
+            intParam('resendSeconds', MARK_SCHEME_RECOVERY_RESEND_SECONDS),
+        ])).recordset,
+
+    completeWithLesson: async (jobId, attemptId, job, file, ocrResult) =>
+        inTransaction(async (transaction) => {
+            const current = (await exec(transaction, `
+                SELECT status, lesson_id, attempt_id,
+                    CASE WHEN attempt_deadline_at > SYSUTCDATETIME()
+                          AND lease_expires_at > SYSUTCDATETIME()
+                        THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END AS before_deadline
+                FROM dbo.mark_scheme_jobs WITH (UPDLOCK, HOLDLOCK)
+                WHERE job_id = @jobId AND teacher_id = @teacherId
+            `, [uuidParam('jobId', jobId), intParam('teacherId', job.teacher_id)])).recordset[0]
+
+            if (!current) throw new Error('Mark scheme job not found')
+            if (current.status === 'complete') return current.lesson_id
+            if (current.status !== 'ocr' ||
+                String(current.attempt_id).toLowerCase() !== attemptId.toLowerCase() ||
+                !current.before_deadline) {
+                throw new Error('Mark scheme attempt no longer owns job')
+            }
+
+            const lessonId = await lessonDb.createLesson(
+                file.originalname.replace(/\.[^.]+$/, ''),
+                job.class_id,
+                file.originalname,
+                file.mimetype,
+                ocrResult.text,
+                ocrResult.structured_scheme,
+                ocrResult.thread_scheme,
+                transaction,
+                { jobId, attemptId }
+            )
+            const hasMultiple = (() => {
+                try {
+                    const parsed = JSON.parse(ocrResult.structured_scheme || '{}')
+                    return parsed.paper_type === 'multi'
+                } catch { return false }
+            })()
+
+            const completion = await exec(transaction, `
+                UPDATE dbo.mark_scheme_jobs
+                SET status = N'complete', lesson_id = @lessonId,
+                    has_multiple_questions = @hasMultiple, error_message = NULL,
+                    completed_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
+                    lease_expires_at = NULL, recovery_due_at = NULL,
+                    recovery_enqueued_at = NULL
+                WHERE job_id = @jobId AND teacher_id = @teacherId
+                  AND attempt_id = @attemptId AND status = N'ocr'
+                  AND lease_expires_at > SYSUTCDATETIME()
+                  AND attempt_deadline_at > SYSUTCDATETIME()
+            `, [
+                uuidParam('jobId', jobId), intParam('teacherId', job.teacher_id),
+                uuidParam('attemptId', attemptId),
+                intParam('lessonId', lessonId),
+                { name: 'hasMultiple', type: sql.Bit, value: hasMultiple },
+            ])
+            if (completion.rowsAffected[0] !== 1) {
+                throw new Error('Mark scheme attempt timed out before completion')
+            }
+            return lessonId
+        }),
 }
 
 // Every class/student method keeps the same optional executor signature so the
@@ -659,6 +1239,22 @@ export const classDb = {
     // Delete the student and their derived data in foreign-key-safe order.
     deleteStudent: async (studentId) =>
         inTransaction(async (transaction) => {
+            // Teacher reviews and blind-check picks reference the student.
+            await exec(transaction, `
+                DELETE FROM dbo.mark_reviews WHERE student_id = @studentId;
+                DELETE FROM dbo.review_blind_picks WHERE student_id = @studentId;
+            `, [intParam('studentId', studentId)])
+
+            // Marking jobs reference the student without ON DELETE CASCADE, so
+            // a student who had ever been queued for marking could not be
+            // deleted. Their OCR try records (marking_ocr_tries) cascade from
+            // the job. A job still in flight loses its row, so the worker's
+            // attempt-fenced writes stop matching and nothing is saved.
+            await exec(transaction, `
+                DELETE FROM dbo.marking_jobs
+                WHERE student_id = @studentId
+            `, [intParam('studentId', studentId)])
+
             await exec(transaction, `
                 DELETE FROM dbo.marking_results
                 WHERE student_id = @studentId
@@ -687,4 +1283,143 @@ export const classDb = {
     // Execute fn atomically. fn receives an mssql Transaction which can be
     // passed unchanged to any accessor's optional executor argument.
     transaction: (fn) => inTransaction(fn),
+}
+
+const nullableIntParam = (name, value) =>
+    value === null || value === undefined ? { name, type: sql.Int, value: null } : intParam(name, value)
+
+const nullableDecimalParam = (name, value) => {
+    if (value !== null && value !== undefined && !Number.isFinite(value)) {
+        throw new TypeError(`${name} must be a number or null`)
+    }
+    return { name, type: sql.Decimal(6, 3), value: value ?? null }
+}
+
+// Every query is scoped to the teacher's own classes, same join as getResults.
+const SQL_REVIEW_RESULTS = `
+    SELECT mr.id AS result_id, mr.student_id, s.student_name,
+           mr.student_grade, mr.final_result, mr.marked_at,
+           r.id AS review_id, r.review_mode, r.outcome, r.teacher_level,
+           r.teacher_mark, r.reason_codes, r.reviewed_at,
+           CASE WHEN p.id IS NULL THEN 0 ELSE 1 END AS blind_pick
+    FROM dbo.marking_results AS mr
+    JOIN dbo.lessons AS l ON l.id = mr.lesson_id
+    JOIN dbo.classes AS c ON c.id = l.class_id
+    JOIN dbo.students AS s ON s.id = mr.student_id
+    LEFT JOIN dbo.mark_reviews AS r ON r.marking_result_id = mr.id
+    LEFT JOIN dbo.review_blind_picks AS p
+        ON p.lesson_id = mr.lesson_id AND p.student_id = mr.student_id
+    WHERE mr.lesson_id = @lessonId AND c.teacher_id = @teacherId
+`
+
+// Teacher reviews of marked essays (see mark_reviews in db/schema.sql).
+export const reviewDb = {
+    listResults: async (lessonId, teacherId, e = pool) =>
+        (await exec(e, SQL_REVIEW_RESULTS, [
+            intParam('lessonId', lessonId),
+            intParam('teacherId', teacherId),
+        ])).recordset,
+
+    getResult: async (lessonId, studentId, teacherId, e = pool) =>
+        (await exec(e, `${SQL_REVIEW_RESULTS} AND mr.student_id = @studentId`, [
+            intParam('lessonId', lessonId),
+            intParam('teacherId', teacherId),
+            intParam('studentId', studentId),
+        ])).recordset[0],
+
+    // Picks the lesson's blind-check essays once, the first time it is asked
+    // with enough marked essays. chooseStudentIds(markedStudentIds) returns
+    // the ones to pick (possibly none, e.g. too few essays yet). Locked so two
+    // requests at once can't both pick.
+    ensureBlindPicks: async (lessonId, teacherId, chooseStudentIds) =>
+        inTransaction(async (transaction) => {
+            const existing = (await exec(transaction, `
+                SELECT p.student_id
+                FROM dbo.review_blind_picks AS p WITH (UPDLOCK, HOLDLOCK)
+                JOIN dbo.lessons AS l ON l.id = p.lesson_id
+                JOIN dbo.classes AS c ON c.id = l.class_id
+                WHERE p.lesson_id = @lessonId AND c.teacher_id = @teacherId
+            `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset
+            if (existing.length > 0) return existing.map(row => row.student_id)
+
+            const marked = (await exec(transaction, `
+                SELECT mr.student_id
+                FROM dbo.marking_results AS mr
+                JOIN dbo.lessons AS l ON l.id = mr.lesson_id
+                JOIN dbo.classes AS c ON c.id = l.class_id
+                WHERE mr.lesson_id = @lessonId AND c.teacher_id = @teacherId
+            `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset
+            const picked = chooseStudentIds(marked.map(row => row.student_id))
+            for (const studentId of picked) {
+                await exec(transaction, `
+                    INSERT INTO dbo.review_blind_picks (lesson_id, student_id)
+                    VALUES (@lessonId, @studentId)
+                `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])
+            }
+            return picked
+        }),
+
+    // Insert or update the review of one marking result. A blind review is
+    // locked once saved: editing it after the suggestion was revealed would
+    // make it no longer blind. Returns { locked: true } in that case.
+    saveReview: async (review) =>
+        inTransaction(async (transaction) => {
+            const existing = (await exec(transaction, `
+                SELECT id, review_mode
+                FROM dbo.mark_reviews WITH (UPDLOCK, HOLDLOCK)
+                WHERE marking_result_id = @resultId
+            `, [intParam('resultId', review.resultId)])).recordset[0]
+            if (existing?.review_mode === 'blind') return { locked: true }
+
+            const params = [
+                intParam('resultId', review.resultId),
+                intParam('lessonId', review.lessonId),
+                intParam('studentId', review.studentId),
+                intParam('teacherId', review.teacherId),
+                textParam('reviewMode', 10, review.reviewMode),
+                textParam('outcome', 10, review.outcome),
+                nullableTextParam('schemeKey', 32, review.engine.schemeKey),
+                nullableTextParam('combineMode', 20, review.engine.combineMode),
+                nullableIntParam('runsPerThread', review.engine.runsPerThread),
+                nullableDecimalParam('fineScore', review.engine.fineScore),
+                nullableIntParam('engineLevel', review.engine.level),
+                intParam('engineMark', review.engine.mark),
+                intParam('engineMaxMark', review.engine.maxMark),
+                textParam('engineMarkedAt', 30, review.engine.markedAt),
+                intParam('teacherLevel', review.teacherLevel),
+                nullableIntParam('teacherMark', review.teacherMark),
+                nullableTextParam('reasonCodes', 200, review.reasonCodes.length ? review.reasonCodes.join(',') : null),
+                nullableIntParam('secondsSpent', review.secondsSpent),
+            ]
+            if (existing) {
+                await exec(transaction, `
+                    UPDATE dbo.mark_reviews SET
+                        teacher_id = @teacherId, outcome = @outcome,
+                        teacher_level = @teacherLevel, teacher_mark = @teacherMark,
+                        reason_codes = @reasonCodes,
+                        -- Time adds up across visits; a save without a time keeps the total.
+                        seconds_spent = CASE WHEN @secondsSpent IS NULL THEN seconds_spent
+                                             ELSE ISNULL(seconds_spent, 0) + @secondsSpent END,
+                        reviewed_at = CONVERT(VARCHAR(19), SYSUTCDATETIME(), 120)
+                    WHERE id = @reviewId
+                `, [...params, intParam('reviewId', existing.id)])
+            } else {
+                await exec(transaction, `
+                    INSERT INTO dbo.mark_reviews (
+                        marking_result_id, lesson_id, student_id, teacher_id,
+                        review_mode, outcome, scheme_key, engine_combine_mode,
+                        engine_runs_per_thread, engine_fine_score, engine_level,
+                        engine_mark, engine_max_mark, engine_marked_at,
+                        teacher_level, teacher_mark, reason_codes, seconds_spent
+                    ) VALUES (
+                        @resultId, @lessonId, @studentId, @teacherId,
+                        @reviewMode, @outcome, @schemeKey, @combineMode,
+                        @runsPerThread, @fineScore, @engineLevel,
+                        @engineMark, @engineMaxMark, @engineMarkedAt,
+                        @teacherLevel, @teacherMark, @reasonCodes, @secondsSpent
+                    )
+                `, params)
+            }
+            return { locked: false, mode: existing ? 'updated' : 'created' }
+        }),
 }

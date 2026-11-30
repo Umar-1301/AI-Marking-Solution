@@ -24,6 +24,13 @@ export async function getLessons() {
     return data
 }
 
+export async function getLessonUploads(lessonId) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/uploads`, { credentials: 'include' })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || 'Failed to load saved uploads')
+    return data
+}
+
 export async function getLesson(lessonId) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}`, { credentials: 'include' })
     const data = await response.json()
@@ -31,8 +38,9 @@ export async function getLesson(lessonId) {
     return data
 }
 
-// Returns { scheme: {...} } for the lesson's selected question, or
-// { scheme: null, ocr_text } as a fallback when there's no usable
+// Returns { scheme: {...}, descriptorThreads: { [descriptorId]: threadId } }
+// for the lesson's selected question. The full thread extraction stays server-side.
+// Falls back to { scheme: null, ocr_text } when there's no usable
 // structured_scheme yet.
 export async function getLessonScheme(lessonId) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}/ocr`, { credentials: 'include' })
@@ -101,6 +109,37 @@ export async function createLesson(classId, markSchemeFile, onEvent = () => { })
     return result
 }
 
+export async function createMarkSchemeJob(classId, file) {
+    const response = await fetch(`${API_BASE}/lessons/mark-scheme-jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ classId, fileName: file.name, mimeType: file.type }),
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || 'Failed to prepare mark scheme upload')
+    return data
+}
+
+export async function queueMarkSchemeJob(jobId) {
+    const response = await fetch(`${API_BASE}/lessons/mark-scheme-jobs/${jobId}/queue`, {
+        method: 'POST',
+        credentials: 'include',
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || 'Failed to queue mark scheme')
+    return data
+}
+
+export async function getMarkSchemeJob(jobId) {
+    const response = await fetch(`${API_BASE}/lessons/mark-scheme-jobs/${jobId}`, {
+        credentials: 'include',
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || 'Failed to check mark scheme status')
+    return data
+}
+
 // Clones a previous lesson's already-extracted mark scheme into a new lesson
 // for the given class — no re-OCR. Returns the same shape createLesson's
 // streamed 'done' event does, so callers can branch on has_multiple_questions
@@ -117,12 +156,12 @@ export async function reuseMarkScheme(sourceLessonId, classId) {
     return data
 }
 
-export async function selectQuestion(lessonId, selectedQuestionIndex) {
+export async function selectQuestion(lessonId, selectedQuestionIndex, questionText) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}/select-question`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ selectedQuestionIndex }),
+        body: JSON.stringify({ selectedQuestionIndex, questionText }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || 'Failed to select question')
@@ -156,11 +195,59 @@ export async function getMarkingResults(lessonId) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}/results`, { credentials: 'include' })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || 'Failed to fetch results')
-    return data.results
+    // blindPendingStudentIds: blind-check essays left out of results until
+    // the teacher has reviewed them. reviewAvailable: teacher review is on
+    // and this lesson's question can be reviewed.
+    // checks (teacher review on): { count, byStudent: { [id]: reasons },
+    // wrongQuestion: { [id]: note } } -- essays that need the teacher's eye.
+    return {
+        results: data.results,
+        blindPendingStudentIds: data.blindPendingStudentIds ?? [],
+        reviewAvailable: Boolean(data.reviewAvailable),
+        checks: data.checks ?? null,
+        // checked: { [id]: { level, mark, markRange, maxMark, suggested } } once reviewed.
+        checked: data.checked ?? {},
+    }
 }
 
-// Requests a short-lived, write-only SAS URL scoped to one student's blob
-// path — the file itself is never sent to our backend, only its name.
+// Teacher review (backend routes/review.js). The backend returns 404 while
+// TEACHER_REVIEW_ENABLED is off; err.status lets pages tell that apart.
+async function reviewRequest(path, options, fallbackMessage) {
+    const response = await fetch(`${API_BASE}/lessons/${path}`, { credentials: 'include', ...options })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) {
+        const error = new Error(data.error || fallbackMessage)
+        error.status = response.status
+        throw error
+    }
+    return data
+}
+
+// Returns { progress: { reviewed, total }, items: [...] }
+export async function getReviewList(lessonId) {
+    return reviewRequest(`${lessonId}/review`, {}, 'Failed to load essays to review')
+}
+
+// Returns { count } -- essays still needing the teacher's check.
+export async function getReviewSummary(lessonId) {
+    return reviewRequest(`${lessonId}/review/summary`, {}, 'Failed to load review summary')
+}
+
+export async function getReviewEssay(lessonId, studentId) {
+    return reviewRequest(`${lessonId}/review/${studentId}`, {}, 'Failed to load essay')
+}
+
+// body: { teacherLevel, teacherMark?, reasonCodes?, secondsSpent? }
+export async function saveReview(lessonId, studentId, body) {
+    return reviewRequest(`${lessonId}/review/${studentId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    }, 'Failed to save review')
+}
+
+// Requests a short-lived, write-only SAS URL and unique upload ID scoped to
+// one student's blob path. The file bytes go directly to Blob Storage.
 export async function getUploadUrl(lessonId, studentId, fileName) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}/students/${studentId}/upload-url`, {
         method: 'POST',
@@ -170,7 +257,45 @@ export async function getUploadUrl(lessonId, studentId, fileName) {
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || 'Failed to get upload URL')
-    return data.uploadUrl
+    return data
+}
+
+export async function confirmStudentUpload(lessonId, studentId, uploadId, fileName, pageCount) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/students/${studentId}/upload-complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ uploadId, fileName, pageCount }),
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || 'Failed to save uploaded work')
+    return data
+}
+
+// The student's saved work (one PDF, or a single photo for older uploads) for
+// the phone camera to reopen. Resolves to null when nothing is saved.
+export async function getStudentUpload(lessonId, studentId) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/students/${studentId}/upload`, {
+        credentials: 'include',
+    })
+    if (response.status === 404) return null
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.error || 'Could not load saved work')
+    }
+    return response.blob()
+}
+
+// Removes a student's saved work after every page was deleted in the camera.
+// A 404 means there is nothing saved, which is the outcome the caller wants.
+export async function deleteStudentUpload(lessonId, studentId) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/students/${studentId}/upload`, {
+        method: 'DELETE',
+        credentials: 'include',
+    })
+    if (response.ok || response.status === 404) return
+    const data = await response.json().catch(() => ({}))
+    throw new Error(data.error || 'Could not delete saved work')
 }
 
 // PUTs straight to blob storage using the SAS URL above — bypasses our own
@@ -199,6 +324,30 @@ export async function uploadToBlob(uploadUrl, file) {
 
 // Queues a marking request for work already stored in Blob Storage.
 // Only identifiers cross this request; teacherId comes from the JWT cookie.
+export async function markStudentsWork(lessonId, studentIds) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/mark-students`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ studentIds }),
+    })
+    if (response.status === 401) {
+        throw new Error('Your session has expired. Please log in again.')
+    }
+    const contentType = response.headers.get('content-type') ?? ''
+    if (!contentType.includes('json')) {
+        throw new Error(`Server error (${response.status}) — is the backend running?`)
+    }
+    const data = await response.json()
+    if (!response.ok) {
+        const error = new Error(data.error || 'Failed to queue student work')
+        error.status = response.status
+        error.studentId = data.studentId
+        throw error
+    }
+    return data
+}
+
 export async function markStudentWork(lessonId, studentId) {
     const response = await fetch(`${API_BASE}/lessons/${lessonId}/mark-student`, {
         method: 'POST',

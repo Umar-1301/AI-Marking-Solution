@@ -46,6 +46,11 @@ class Question(StrictBaseModel):
     question_number: str
     marks: int | NotFound
     description: str
+    # The question's own wording, verbatim, when the mark scheme prints it.
+    # Separate from `description` (a short summary by design): essay
+    # questions are often only on the question paper, so this is frequently
+    # NOT_FOUND -- the teacher confirms or supplies it before marking.
+    question_text: str | NotFound
     assessment_objectives: list[AssessmentObjective]
     band_constraints: list[BandConstraint]
 
@@ -55,3 +60,28 @@ class MarkSchemeExtraction(StrictBaseModel):
     total_marks: int | NotFound
     delimiter_token: str
     questions: list[Question]
+
+
+class OutlineQuestion(StrictBaseModel):
+    question_number: str
+    marks: int | NotFound
+    description: str
+    section_start: str
+
+
+class SharedSection(StrictBaseModel):
+    title: str
+    section_start: str
+    applies_to: list[str]
+
+
+class MarkSchemeOutline(StrictBaseModel):
+    total_marks: int | NotFound
+    delimiter_token: str
+    questions: list[OutlineQuestion]
+    shared_sections: list[SharedSection]
+
+
+class SingleQuestionExtraction(StrictBaseModel):
+    delimiter_token: str
+    question: Question

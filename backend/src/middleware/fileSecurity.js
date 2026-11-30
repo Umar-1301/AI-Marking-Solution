@@ -11,7 +11,9 @@ function secLog(req, slot, check, status, detail) {
     }
 }
 
-function validateFilename(original) {
+// Exported so the checks for files that reach Blob storage directly from the
+// browser (services/fileChecks.js) apply exactly the same filename rules.
+export function validateFilename(original) {
     if (original.length > 255)
         return 'Filename must not exceed 255 characters'
     if (original.includes('\0') || original.includes('%00'))

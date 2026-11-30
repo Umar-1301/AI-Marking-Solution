@@ -12,6 +12,7 @@ from validation.descriptor_validation import (
 
 
 def _scheme(*, ao="AO4", band="Level 2", descriptor=None, descriptors=None):
+    companion_band = "Level 1" if band != "Level 1" else "Level 2"
     return {
         "questions": [{
             "question_number": "Q4",
@@ -19,6 +20,7 @@ def _scheme(*, ao="AO4", band="Level 2", descriptor=None, descriptors=None):
                 "ao": ao,
                 "bands": [{
                     "band": band,
+                    "marks": "4-6",
                     "descriptor": descriptor or (
                         "• Comment on ideas.\n"
                         "• Straightforward opinions are offered.\n"
@@ -29,6 +31,11 @@ def _scheme(*, ao="AO4", band="Level 2", descriptor=None, descriptors=None):
                         "Straightforward opinions are offered.",
                         "References are valid.",
                     ],
+                }, {
+                    "band": companion_band,
+                    "marks": "1-3",
+                    "descriptor": "Basic comments.",
+                    "descriptors": ["Basic comments."],
                 }],
             }],
         }],
@@ -226,9 +233,9 @@ class DescriptorValidationTests(unittest.TestCase):
             ],
         )
 
-        # The boundary checker intentionally cannot infer sentence boundaries.
-        # The content layer separately proves the list preserved all text.
-        self.assertEqual(len(validate_descriptor_shapes(source)), 1)
+        # The boundary checker uses its prose sentence fallback here; the
+        # content layer separately proves the list preserved all text.
+        self.assertEqual(validate_descriptor_shapes(source), [])
         self.assertEqual(validate_descriptor_content_integrity(source), [])
 
     def test_content_integrity_reports_changed_descriptor_content(self):

@@ -1,9 +1,5 @@
-// Service Bus connection for this worker service — retrieval only.
-//
-// Sending to the queue is the backend's concern and lives there
-// (backend/src/services/queueService.js). This file exists solely so
-// markingWorker.js has a connection to receive from; nothing here should
-// grow a sender.
+// The backend sends pre-OCR jobs. The worker receives those jobs and both
+// sends and receives post-OCR model marking jobs.
 //
 // Local uses the emulator's connection string (the emulator cannot do
 // Entra ID at all). Production uses the namespace hostname plus the

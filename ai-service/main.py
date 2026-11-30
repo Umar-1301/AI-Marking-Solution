@@ -1,6 +1,10 @@
 import os
+import re
 import sys
 import json as _json
+import time
+from hashlib import sha256
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Load local.env before any model imports.
@@ -13,41 +17,58 @@ if _env_file.exists():
             os.environ.setdefault(_k.strip(), _v.strip())
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 # Add parent directory to path so we can find llm_service and ocr_service
 sys.path.append(str(Path(__file__).parent))
 
 from llm_service import (
-    DescriptorContentIntegrityError,
     DescriptorValidationError,
     ExtractionError,
     FinalMarkingValidationError,
-    extract_mark_scheme,
+    MarkingDeadlineExceeded,
+    marking_deadline,
     generate_aggregation_response,
     generate_final_marking_response,
-    generate_thread_description_response,
     generate_llm_response,
 )
 from ocr_service import extract_text_from_file
-from student_ocr_service import extract_student_ocr
-from rag_service import add_exemplar, get_similar, list_exemplars, delete_exemplar
-from security import ms_ocr_sanitisation
-from validation.descriptor_id_enrichment import add_descriptor_ids
-from validation.descriptor_integrity_validation import (
-    validate_descriptor_content_integrity,
+from scheme_extraction import describe_threads_by_question, extract_checked_scheme
+from student_ocr_service import (
+    extract_student_ocr_batch, extract_student_ocr_pdf, extract_student_ocr_with_raw,
 )
-from validation.descriptor_validation import validate_descriptor_shapes
+from observability import cost_tracker
+from rag_service import (
+    add_exemplar,
+    delete_exemplar,
+    get_examples_by_band,
+    get_similar,
+    list_exemplars,
+    scheme_fingerprint,
+)
+from security import ms_ocr_sanitisation
+from specialists.orchestrate import (
+    ENGINE_CURRENT,
+    ENGINE_GENERAL,
+    general_engine_ao,
+    mark_ao_with_specialists,
+)
+from specialists.resolve import resolve_specialist_final_result
 from validation.mark_int_validation import validate_mark_totals
 from transformations.segment_transormation import transform_segment_mark_scheme
 from aggregation.next_band_threads import get_next_band_threads
 from final_marking.context import build_final_marking_context
 from observability.event_log import (
     log_descriptor_validation_issues,
+    log_mark_scheme_failure,
+    log_mark_scheme_stage,
     log_mark_total_validation_event,
     log_security_stripped,
     log_student_ocr_done,
+    mark_scheme_log_context,
 )
+from observability.raw_response_capture import save_raw_student_ocr_response
 
 # When Umar's Chandra OCR is available, swap these two lines back in:
 # from model.marker import run_marking
@@ -61,18 +82,65 @@ async def lifespan(_: FastAPI):
 app = FastAPI(lifespan=lifespan)
 
 
-def _log_thread_extraction_complete() -> None:
-    print("[THREAD EXTRACTION] Complete", flush=True)
-
-
 # ── POST /ocr ─────────────────────────────────────────────────────────────────
 # Call 1: OCR the mark scheme, then extract its structure with the LLM.
 # Runs once per lesson — the structured result is stored so marking calls
 # receive clean JSON rather than raw OCR text on every student submission.
 @app.post("/ocr")
-async def ocr_file(file: UploadFile = File(...)):
-    file_bytes  = await file.read()
-    raw_text    = extract_text_from_file(file_bytes, file.filename)
+def ocr_file(
+    file: UploadFile = File(...),
+    x_mark_scheme_deadline: str | None = Header(default=None),
+    x_mark_scheme_job_id: str | None = Header(default=None),
+    x_mark_scheme_attempt_id: str | None = Header(default=None),
+):
+    with mark_scheme_log_context(x_mark_scheme_job_id, x_mark_scheme_attempt_id):
+        started = time.monotonic()
+        log_mark_scheme_stage("request", "start", f"file={file.filename}")
+        try:
+            result = _process_mark_scheme_ocr(file, x_mark_scheme_deadline)
+        except HTTPException as exc:
+            log_mark_scheme_failure(exc)
+            raise
+        except Exception as exc:
+            log_mark_scheme_failure(exc)
+            raise HTTPException(status_code=500, detail="Mark scheme processing failed") from exc
+        log_mark_scheme_stage(
+            "request", "complete", f"elapsed_ms={round((time.monotonic() - started) * 1000)}"
+        )
+        return result
+
+
+def _process_mark_scheme_ocr(file: UploadFile, x_mark_scheme_deadline: str | None):
+    # This endpoint performs blocking Datalab and OpenAI calls. FastAPI runs a
+    # synchronous path function in its thread pool, allowing concurrent jobs.
+    remaining_seconds = 180.0
+    if x_mark_scheme_deadline:
+        try:
+            requested_deadline = datetime.fromisoformat(
+                x_mark_scheme_deadline.replace("Z", "+00:00")
+            )
+            if requested_deadline.tzinfo is None:
+                raise ValueError("deadline must include timezone")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid mark scheme deadline") from exc
+        remaining_seconds = min(
+            remaining_seconds,
+            (requested_deadline - datetime.now(timezone.utc)).total_seconds(),
+        )
+    if remaining_seconds <= 0:
+        raise HTTPException(status_code=504, detail="Mark scheme processing timed out")
+    deadline = time.monotonic() + remaining_seconds
+
+    def time_left() -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HTTPException(status_code=504, detail="Mark scheme processing timed out")
+        return remaining
+
+    file_bytes  = file.file.read()
+    log_mark_scheme_stage("ocr", "start", f"bytes={len(file_bytes)}")
+    raw_text    = extract_text_from_file(file_bytes, file.filename, deadline=deadline)
+    log_mark_scheme_stage("ocr", "pass", f"characters={len(raw_text)}")
 
     # Run on raw_text, BEFORE sanitize() runs — sanitize()'s HTML-tag
     # stripping (<[^>]*>) matches from the first < to the first >, which
@@ -92,71 +160,70 @@ async def ocr_file(file: UploadFile = File(...)):
 
     clean_text = ms_ocr_sanitisation.sanitize(raw_text)
 
-    # clean_text (not wrapped_text) is what gets returned/stored — the
-    # delimiter markers are a prompt-construction detail for the extraction
-    # call only, never part of the mark scheme content itself.
-    wrapped_text, token = ms_ocr_sanitisation.wrap_for_prompt(clean_text)
-    structured_scheme   = extract_mark_scheme(wrapped_text, token)
-
-    # Keep descriptor validation as deliberately separate layers. The boundary
-    # check verifies that the application and model found the same points;
-    # content integrity verifies that joining the model points preserves the
-    # complete raw descriptor text. Only then can deterministic IDs be added.
-    descriptor_shape_issues = validate_descriptor_shapes(structured_scheme)
-    if descriptor_shape_issues:
-        log_descriptor_validation_issues(descriptor_shape_issues)
-        raise DescriptorValidationError(
-            "Extracted descriptor boundaries did not match the source descriptor"
-        )
-
-    descriptor_content_issues = validate_descriptor_content_integrity(
-        structured_scheme
+    # The outline and every question use a fresh delimiter token. The raw
+    # clean text is still what gets stored, and every call uses this job's
+    # remaining time rather than starting a fresh timeout.
+    log_mark_scheme_stage("extraction", "start")
+    structured_scheme = extract_checked_scheme(
+        clean_text, time_left, log_descriptor_validation_issues,
     )
-    if descriptor_content_issues:
-        log_descriptor_validation_issues(descriptor_content_issues)
-        raise DescriptorContentIntegrityError(
-            "Extracted descriptor content did not match the raw descriptor"
-        )
-
-    structured_scheme, descriptor_id_issues = add_descriptor_ids(
-        structured_scheme
+    log_mark_scheme_stage(
+        "extraction", "pass",
+        f"kept={len(structured_scheme['questions'])} skipped={len(structured_scheme['skipped_questions'])}",
     )
-    if descriptor_id_issues:
-        log_descriptor_validation_issues(descriptor_id_issues)
-        raise DescriptorValidationError(
-            "Descriptor provenance IDs could not be generated safely"
-        )
 
-    # This operates after all descriptor transformations so the object returned
-    # by /ocr has passed every deterministic post-extraction validation.
-    structured_scheme, _ = validate_mark_totals(
+    # Mark totals are checked after per-question descriptor validation.
+    log_mark_scheme_stage("mark_totals", "start")
+    structured_scheme, corrections = validate_mark_totals(
         structured_scheme,
         event_handler=log_mark_total_validation_event,
     )
+    log_mark_scheme_stage("mark_totals", "complete", f"corrections={len(corrections)}")
 
+    log_mark_scheme_stage("thread_extraction", "start")
     thread_scheme_input = transform_segment_mark_scheme(structured_scheme)
 
-    thread_scheme_text = _json.dumps(thread_scheme_input, ensure_ascii=False)
-    thread_scheme_text, lookalikes = (
-        ms_ocr_sanitisation.strip_delimiter_like_patterns(thread_scheme_text)
+    thread_scheme, thread_skipped = describe_threads_by_question(thread_scheme_input, time_left)
+    if thread_skipped:
+        structured_scheme["skipped_questions"].extend(thread_skipped)
+        available = set(thread_scheme["questions"])
+        structured_scheme["questions"] = [
+            question for question in structured_scheme["questions"]
+            if question["question_number"] in available
+        ]
+        if not structured_scheme["questions"]:
+            raise DescriptorValidationError("No question has a usable thread description")
+        if structured_scheme["paper_type"] == "single":
+            raise DescriptorValidationError("The question's thread description could not be extracted")
+    time_left()
+    log_mark_scheme_stage(
+        "thread_extraction", "pass",
+        f"kept={len(structured_scheme['questions'])} skipped={len(thread_skipped)}",
     )
-    if lookalikes:
-        log_security_stripped(lookalikes)
-
-    wrapped_thread_scheme, thread_token = ms_ocr_sanitisation.wrap_for_prompt(
-        thread_scheme_text
-    )
-    thread_scheme = generate_thread_description_response(
-        wrapped_thread_scheme,
-        thread_token,
-    )
-    _log_thread_extraction_complete()
 
     return {
         "text": clean_text,
         "structured_scheme": structured_scheme,
         "thread_scheme": thread_scheme,
     }
+
+def _scheme_key(thread_extraction) -> str | None:
+    """Fingerprint of the selected question's mark scheme, for matching
+    stored examples to the scheme they were marked on."""
+    try:
+        return scheme_fingerprint(_json.loads(thread_extraction))
+    except (TypeError, _json.JSONDecodeError):
+        return None
+
+def _holistic_level(holistic_result) -> int | None:
+    """The holistic marker's awarded level number ("Level 3" -> 3), used only
+    to break ties between specialist threads. None if it can't be read."""
+    try:
+        band = holistic_result["rubric_breakdown"][0]["awarded_band"]
+    except (KeyError, IndexError, TypeError):
+        return None
+    match = re.search(r"\d+", band or "")
+    return int(match.group()) if match else None
 
 def _question_number_from_scheme(scheme_text: str):
     try:
@@ -168,7 +235,7 @@ def _question_number_from_scheme(scheme_text: str):
 
 def _assessment_objective_descriptions_from_scheme(
     scheme_text: str,
-) -> list[dict[str, str]]:
+) -> list[str]:
     try:
         parsed = _json.loads(scheme_text)
     except (TypeError, _json.JSONDecodeError):
@@ -186,34 +253,233 @@ def _assessment_objective_descriptions_from_scheme(
         if not isinstance(objective, dict):
             continue
 
-        ao = objective.get("ao")
         description = objective.get("description")
-        if not isinstance(ao, str) or not ao.strip():
-            continue
         if not isinstance(description, str) or not description.strip():
             continue
 
-        descriptions.append({
-            "ao": ao.strip(),
-            "description": description.strip(),
-        })
+        descriptions.append(description.strip())
 
     return descriptions
 
 # ── POST /mark-with-scheme-text ───────────────────────────────────────────────
 # Like /mark but accepts the mark scheme as pre-extracted text rather than a
 # file — avoids re-OCRing the scheme on every student submission.
+def _student_deadline(header: str | None, maximum_seconds: float = 300.0) -> float:
+    remaining_seconds = maximum_seconds
+    if isinstance(header, str) and header:
+        try:
+            requested_deadline = datetime.fromisoformat(header.replace("Z", "+00:00"))
+            if requested_deadline.tzinfo is None:
+                raise ValueError("deadline must include timezone")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid student marking deadline") from exc
+        remaining_seconds = min(
+            remaining_seconds,
+            (requested_deadline - datetime.now(timezone.utc)).total_seconds(),
+        )
+    if remaining_seconds <= 0:
+        raise HTTPException(status_code=504, detail="Student marking timed out")
+    return time.monotonic() + remaining_seconds
+
+
 @app.post("/mark-with-scheme-text")
 async def mark_with_scheme_text(
     student_work:      UploadFile = File(...),
     scheme_text:       str        = Form(...),
     thread_extraction: str        = Form(default=''),
-    question:          str        = Form(default='')
+    # The question wording the teacher confirmed; '' for lessons created
+    # before confirmation existed.
+    question_text:     str        = Form(default=''),
+    x_student_marking_deadline: str | None = Header(default=None),
 ):
+    # Blocking OCR and LLM calls run in FastAPI's thread pool. The deadline
+    # travels from the worker and bounds each third-party request.
+    deadline = _student_deadline(x_student_marking_deadline)
+
     student_bytes = await student_work.read()
-    structured_ocr = extract_student_ocr(student_bytes, student_work.filename)
+    return await run_in_threadpool(
+        _process_student_marking, student_bytes, student_work.filename,
+        scheme_text, thread_extraction, question_text, deadline,
+    )
+
+
+def _with_batch_ocr_cost(extract, *args):
+    """Runs one batch OCR request with its own cost count. The batch's OCR
+    covers several students, and each is then marked by its own
+    /mark-with-ocr-text request, so the Datalab cost is logged here per batch
+    rather than per essay."""
+    cost_tracker.start()
+    cost_tracker.set_stage("ocr")
+    texts = extract(*args)
+    cost = cost_tracker.summary() or {}
+    print(f"[COST] batch OCR ${cost.get('datalab_usd', 0):.4f} "
+          f"({cost.get('datalab_pages', 0)} page(s), {len(texts)} student file(s))", flush=True)
+    return texts
+
+
+@app.post("/student-ocr-batch")
+async def student_ocr_batch(
+    student_works: list[UploadFile] = File(...),
+    slot_keys: list[str] = Form(...),
+    x_student_marking_deadline: str | None = Header(default=None),
+):
+    if len(student_works) != len(slot_keys) or not student_works:
+        raise HTTPException(status_code=400, detail="Batch files and slot keys must match")
+    deadline = _student_deadline(x_student_marking_deadline, 900.0)
+    jpegs = [await file.read() for file in student_works]
+    names = [re.fullmatch(
+        r"queue-test-([A-Za-z0-9-]+)-u(\d+)-student-\d+\.jpe?g",
+        file.filename or "", re.IGNORECASE,
+    ) for file in student_works]
+    same_run = all(names) and all(
+        match.group(1) == names[0].group(1) and match.group(2) == names[0].group(2)
+        for match in names
+    )
+    monitor = {
+        "run_key": names[0].group(1),
+        "user_slot": int(names[0].group(2)),
+        "batch_key": sha256("|".join(sorted(slot_keys)).encode()).hexdigest()[:16],
+        "file_count": len(jpegs),
+    } if same_run else None
+    try:
+        texts = await run_in_threadpool(
+            _with_batch_ocr_cost, extract_student_ocr_batch, jpegs, deadline, monitor
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        # This endpoint is used only by the local batch experiment. Return
+        # the provider failure so the worker log identifies the failed stage.
+        raise HTTPException(status_code=502, detail=f"{type(exc).__name__}: {str(exc)[:250]}") from exc
+    return {
+        "page_count": len(texts),
+        "students": [
+            {"slot_key": key, "handwritten_work": text}
+            for key, text in zip(slot_keys, texts) if text is not None
+        ],
+        "empty_slot_keys": [
+            key for key, text in zip(slot_keys, texts) if text is None
+        ],
+    }
+
+
+@app.post("/student-ocr-pdf-batch")
+async def student_ocr_pdf_batch(
+    batch_pdf: UploadFile = File(...),
+    page_keys: list[str] = Form(...),
+    source_names: list[str] = Form(default=[]),
+    x_student_marking_deadline: str | None = Header(default=None),
+):
+    if not 1 <= len(page_keys) <= 6 or len(set(page_keys)) != len(page_keys):
+        raise HTTPException(status_code=400, detail="Provide 1 to 6 unique page keys")
+    if batch_pdf.content_type != "application/pdf":
+        raise HTTPException(status_code=400, detail="Combined OCR file must be a PDF")
+    if source_names and len(source_names) != len(page_keys):
+        raise HTTPException(status_code=400, detail="Source names must match pages")
+    deadline = _student_deadline(x_student_marking_deadline, 900.0)
+    pdf_bytes = await batch_pdf.read()
+    names = [re.fullmatch(
+        r"queue-test-([A-Za-z0-9-]+)-u(\d+)-student-\d+\.jpe?g",
+        name, re.IGNORECASE,
+    ) for name in source_names]
+    same_run = names and all(names) and all(
+        match.group(1) == names[0].group(1) and match.group(2) == names[0].group(2)
+        for match in names
+    )
+    monitor = {
+        "run_key": names[0].group(1),
+        "user_slot": int(names[0].group(2)),
+        "batch_key": sha256("|".join(page_keys).encode()).hexdigest()[:16],
+        "file_count": len(set(source_names)),
+    } if same_run else None
+    try:
+        texts = await run_in_threadpool(
+            _with_batch_ocr_cost, extract_student_ocr_pdf, pdf_bytes, len(page_keys), deadline, monitor, True
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"{type(exc).__name__}: {str(exc)[:250]}") from exc
+    return {
+        "page_count": len(texts),
+        "students": [
+            {"slot_key": key, "handwritten_work": text}
+            for key, text in zip(page_keys, texts) if isinstance(text, str)
+        ],
+        "empty_slot_keys": [
+            key for key, text in zip(page_keys, texts) if text is None
+        ],
+        "failed_pages": [
+            {"slot_key": key, "error": text["error"]}
+            for key, text in zip(page_keys, texts) if isinstance(text, dict)
+        ],
+    }
+
+
+@app.post("/mark-with-ocr-text")
+async def mark_with_ocr_text(
+    student_ocr_text: str = Form(...),
+    scheme_text: str = Form(...),
+    thread_extraction: str = Form(default=''),
+    question_text: str = Form(default=''),
+    x_student_marking_deadline: str | None = Header(default=None),
+):
+    deadline = _student_deadline(x_student_marking_deadline, 900.0)
+    return await run_in_threadpool(
+        _mark_ocr_text, student_ocr_text, scheme_text, thread_extraction, question_text, deadline
+    )
+
+
+def _process_student_marking(student_bytes, filename, scheme_text, thread_extraction,
+                             question_text, deadline):
+    # One essay's cost, from OCR to the final result; the batch path counts
+    # its OCR per batch instead (_with_batch_ocr_cost).
+    cost_tracker.start()
+    cost_tracker.set_stage("ocr")
+
+    structured_ocr, raw_ocr = extract_student_ocr_with_raw(
+        student_bytes,
+        filename,
+        deadline=deadline,
+    )
+    _time_left(deadline)
+    save_raw_student_ocr_response(structured_ocr, raw_ocr)
     raw_text       = structured_ocr.get("handwritten_work", "")
     log_student_ocr_done(len(raw_text))
+    return _mark_student_text(raw_text, scheme_text, thread_extraction, question_text, deadline)
+
+
+def _mark_ocr_text(raw_text, scheme_text, thread_extraction, question_text, deadline):
+    cost_tracker.start()
+    return _mark_student_text(raw_text, scheme_text, thread_extraction, question_text, deadline)
+
+
+def _time_left(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise HTTPException(status_code=504, detail="Student marking timed out")
+    return remaining
+
+
+def _mark_student_text(raw_text, scheme_text, thread_extraction, question_text, deadline):
+    """The one marking path for both the single-file and the batch endpoints:
+    holistic marking, then either the specialist engine (single-AO,
+    level-based questions) or aggregation + final marking. Every OpenAI call
+    is bounded by the worker's deadline -- the specialist calls through
+    marking_deadline(), the rest through time_left()."""
+    try:
+        with marking_deadline(deadline):
+            return _mark_student_text_within_deadline(
+                raw_text, scheme_text, thread_extraction, question_text, deadline
+            )
+    except MarkingDeadlineExceeded as exc:
+        raise HTTPException(status_code=504, detail="Student marking timed out") from exc
+
+
+def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
+                                       question_text, deadline):
+    def time_left() -> float:
+        return _time_left(deadline)
 
     # Same treatment as /ocr gives the mark scheme, run BEFORE sanitize() for
     # the same reason: sanitize()'s HTML-tag stripping (<[^>]*>) matches from
@@ -227,100 +493,195 @@ async def mark_with_scheme_text(
 
     # Post-OCR sanitisation + delimiting for the student's raw OCR text, same
     # as /ocr does for the mark scheme. Only student_work goes through this
-    # here — scheme_text and question have already passed through their own
-    # sanitisation earlier in the pipeline (scheme_text via /ocr) by the time
-    # they reach this endpoint.
+    # here — scheme_text has already passed through its own sanitisation via
+    # /ocr by the time it reaches this endpoint.
     student_text                        = ms_ocr_sanitisation.sanitize(raw_text)
     wrapped_student_text, expected_token = ms_ocr_sanitisation.wrap_for_prompt(student_text)
 
-    question_number = _question_number_from_scheme(scheme_text)
-    exemplars       = get_similar(student_text, question_number, n=3)
+    # The question wording the teacher confirmed. Teacher-typed text that goes
+    # straight into prompts, so it gets the same delimiter stripping and
+    # sanitisation as every other free-text input. Empty on lessons created
+    # before confirmation existed -- callers below fall back as before.
+    question_text, question_lookalikes = ms_ocr_sanitisation.strip_delimiter_like_patterns(
+        question_text or ""
+    )
+    if question_lookalikes:
+        log_security_stripped(question_lookalikes)
+    question_text = ms_ocr_sanitisation.sanitize(question_text).strip()
 
+    assessment_focus = _assessment_objective_descriptions_from_scheme(scheme_text)
+    # Examples are matched by a fingerprint of the selected question's mark
+    # scheme, not by question number, so they are only ever shown alongside
+    # the scheme they were marked on.
+    scheme_key      = _scheme_key(thread_extraction)
+    cost_tracker.set_stage("examples")
+    exemplars       = get_similar(
+        student_text, scheme_key, n=3, timeout_seconds=time_left()
+    )
+
+    # Route single-AO, level-based questions through the independent-
+    # specialists marking architecture instead of the existing aggregation +
+    # single-call final marking. Anything with several AOs, point-based
+    # questions (stored with no level threads, e.g. Q1), or descriptor IDs
+    # the climbing code can't parse keeps using the existing pipeline below.
+    # AO4 stays on the AO4-tuned "current" engine unless
+    # SPECIALIST_AO4_ENGINE=general -- kept until the two are compared.
+    specialist_ao = None
+    try:
+        _probe_thread_extraction = _json.loads(thread_extraction)
+        if isinstance(_probe_thread_extraction, dict):
+            specialist_ao = general_engine_ao(_probe_thread_extraction)
+    except (TypeError, _json.JSONDecodeError):
+        specialist_ao = None
+    use_specialists = specialist_ao is not None
+    if use_specialists and specialist_ao[0] == "AO4":
+        specialist_engine = os.getenv("SPECIALIST_AO4_ENGINE", ENGINE_CURRENT)
+    else:
+        specialist_engine = ENGINE_GENERAL
+
+    cost_tracker.set_stage("holistic")
     raw = generate_llm_response(
-        question=question,
+        # Holistic marking receives the complete selected-question scheme,
+        # including its AO descriptions. With a confirmed question it also
+        # checks the question against the scheme (question_mismatch); without
+        # one it derives the task from the rubric, as before.
+        question=question_text,
         essay=wrapped_student_text,
         rubric=scheme_text,
         expected_token=expected_token,
         max_score=100,
         exemplars=exemplars or None,
+        timeout_seconds=time_left(),
     )
+    time_left()
 
-    try:
-        rubric_breakdown = raw.get("rubric_breakdown", [])
-        if not rubric_breakdown:
-            raise ValueError("Aggregation requires an awarded rubric band")
-
-        awarded_band = rubric_breakdown[0].get("awarded_band")
-        if not awarded_band:
-            raise ValueError("Aggregation requires an awarded rubric band")
-
-        selected_thread_extraction = _json.loads(thread_extraction)
-        next_band_threads = get_next_band_threads(
-            awarded_band,
-            selected_thread_extraction,
-        )
-
-        aggregation_mark_scheme = {
-            "awarded_band": awarded_band,
-            "thread_extraction": selected_thread_extraction,
-            "next_band_context": next_band_threads,
-        }
-
-        aggregation_result = generate_aggregation_response(
-            question=question,
-            student_response=wrapped_student_text,
-            extracted_result=raw,
-            mark_scheme_extraction=aggregation_mark_scheme,
-            expected_token=expected_token,
-        )
-        aggregation = {
-            "status": "complete",
-            "result": aggregation_result,
-        }
-    except (ValueError, TypeError, _json.JSONDecodeError) as e:
+    if use_specialists:
+        ao_key, ao_raw = specialist_ao
         aggregation = {
             "status": "skipped",
-            "reason": str(e),
+            "reason": f"Using specialist marking architecture ({specialist_engine}) for {ao_key}",
         }
-    except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError) as e:
-        aggregation = {
-            "status": "failed",
-            "reason": str(e),
-        }
+        try:
+            ao = {
+                "ao": ao_key,
+                "marks_available": _probe_thread_extraction.get("marks_available"),
+                "band_marks": ao_raw["band_marks"],
+                "threads": ao_raw["threads"],
+            }
+            scheme = _json.loads(scheme_text)
+            cost_tracker.set_stage("specialists")
+            # Every specialist call inside is bounded by the deadline set in
+            # _mark_student_text (llm_service.marking_deadline).
+            specialist_result = mark_ao_with_specialists(
+                question=question_text or scheme.get("description", ""),
+                essay_text=raw_text,
+                ao=ao,
+                engine=specialist_engine,
+                holistic_level=_holistic_level(raw),
+                examples=(
+                    get_examples_by_band(scheme_key, exclude_texts=(raw_text,))
+                    if specialist_engine == ENGINE_GENERAL
+                    else None
+                ),
+            )
+            final_result = resolve_specialist_final_result(specialist_result, ao["threads"])
+        except (ValueError, TypeError, KeyError, _json.JSONDecodeError) as e:
+            final_result = {"status": "skipped", "reason": str(e)}
+            print("[FINAL MARKING] Skipped (specialists): required inputs unavailable", flush=True)
+        except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError) as e:
+            final_result = {"status": "failed", "reason": str(e)}
+            print("[FINAL MARKING] Failed (specialists): result could not be verified", flush=True)
+    else:
+        try:
+            rubric_breakdown = raw.get("rubric_breakdown", [])
+            if not rubric_breakdown:
+                raise ValueError("Aggregation requires an awarded rubric band")
 
-    try:
-        final_context = build_final_marking_context(
-            aggregation, _json.loads(scheme_text), _json.loads(thread_extraction)
-        )
-        final_input, lookalikes = ms_ocr_sanitisation.strip_delimiter_like_patterns(
-            _json.dumps(final_context, ensure_ascii=False)
-        )
-        if lookalikes:
-            log_security_stripped(lookalikes)
-        wrapped_final_input, final_token = ms_ocr_sanitisation.wrap_for_prompt(
-            ms_ocr_sanitisation.sanitize(final_input)
-        )
-        final_result = {
-            "status": "complete",
-            "result": generate_final_marking_response(
-                wrapped_final_input, final_token, final_context
-            ),
-        }
-    except (ValueError, TypeError) as e:
-        final_result = {"status": "skipped", "reason": str(e)}
-        print("[FINAL MARKING] Skipped: required inputs unavailable", flush=True)
-    except FinalMarkingValidationError as e:
-        final_result = {
-            "status": "failed",
-            "reason": str(e),
-            "model_result": e.model_result,
-        }
-        print("[FINAL MARKING] Failed validation; model result retained", flush=True)
-    except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError) as e:
-        final_result = {"status": "failed", "reason": str(e)}
-        print("[FINAL MARKING] Failed: result could not be verified", flush=True)
+            awarded_band = rubric_breakdown[0].get("awarded_band")
+            if not awarded_band:
+                raise ValueError("Aggregation requires an awarded rubric band")
+            if not assessment_focus:
+                raise ValueError(
+                    "Aggregation requires assessment-objective descriptions "
+                    "from the selected scheme"
+                )
 
+            selected_thread_extraction = _json.loads(thread_extraction)
+            next_band_threads = get_next_band_threads(
+                awarded_band,
+                selected_thread_extraction,
+            )
+
+            aggregation_mark_scheme = {
+                "awarded_band": awarded_band,
+                "thread_extraction": selected_thread_extraction,
+                "next_band_context": next_band_threads,
+            }
+
+            cost_tracker.set_stage("aggregation")
+            aggregation_result = generate_aggregation_response(
+                assessment_focus=assessment_focus,
+                student_response=wrapped_student_text,
+                extracted_result=raw,
+                mark_scheme_extraction=aggregation_mark_scheme,
+                expected_token=expected_token,
+                timeout_seconds=time_left(),
+            )
+            aggregation = {
+                "status": "complete",
+                "result": aggregation_result,
+            }
+        except (ValueError, TypeError, _json.JSONDecodeError) as e:
+            aggregation = {
+                "status": "skipped",
+                "reason": str(e),
+            }
+        except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError) as e:
+            aggregation = {
+                "status": "failed",
+                "reason": str(e),
+            }
+
+        try:
+            final_context = build_final_marking_context(
+                aggregation, _json.loads(scheme_text), _json.loads(thread_extraction)
+            )
+            final_input, lookalikes = ms_ocr_sanitisation.strip_delimiter_like_patterns(
+                _json.dumps(final_context, ensure_ascii=False)
+            )
+            if lookalikes:
+                log_security_stripped(lookalikes)
+            wrapped_final_input, final_token = ms_ocr_sanitisation.wrap_for_prompt(
+                ms_ocr_sanitisation.sanitize(final_input)
+            )
+            cost_tracker.set_stage("final marking")
+            final_result = {
+                "status": "complete",
+                "result": generate_final_marking_response(
+                    wrapped_final_input, final_token, final_context,
+                    timeout_seconds=time_left(),
+                ),
+            }
+        except (ValueError, TypeError) as e:
+            final_result = {"status": "skipped", "reason": str(e)}
+            print("[FINAL MARKING] Skipped: required inputs unavailable", flush=True)
+        except FinalMarkingValidationError as e:
+            final_result = {
+                "status": "failed",
+                "reason": str(e),
+                "model_result": e.model_result,
+            }
+            print("[FINAL MARKING] Failed validation; model result retained", flush=True)
+        except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError) as e:
+            final_result = {"status": "failed", "reason": str(e)}
+            print("[FINAL MARKING] Failed: result could not be verified", flush=True)
+
+    cost = cost_tracker.summary()
+    print(cost_tracker.log_line(cost), flush=True)
+
+    time_left()
     return {
+        "cost":                     cost,
         "score":                    raw.get("score", 0),
         "maxScore":                 raw.get("maxScore"),
         "strengths":                raw.get("strengths", []),
@@ -344,9 +705,20 @@ async def create_exemplar(
     question_number: str        = Form(...),
     score:           int        = Form(...),
     max_marks:       int        = Form(...),
+    thread_extraction: str      = Form(...),
     band:            int        = Form(default=None),
     source:          str        = Form(default=""),
 ):
+    # The same per-question thread_extraction JSON the marking endpoint
+    # receives -- an example is only ever shown alongside the mark scheme it
+    # was marked on.
+    scheme_key = _scheme_key(thread_extraction)
+    if not scheme_key:
+        from fastapi import HTTPException
+        raise HTTPException(
+            status_code=400,
+            detail="thread_extraction must be the selected question's mark scheme, with levels",
+        )
     file_bytes  = await file.read()
     essay_text  = extract_text_from_file(file_bytes, file.filename)
     exemplar_id = add_exemplar(
@@ -354,10 +726,17 @@ async def create_exemplar(
         question_number=question_number,
         score=score,
         max_marks=max_marks,
+        scheme_key=scheme_key,
         band=band,
         source=source,
     )
-    return {"id": exemplar_id, "question_number": question_number, "score": score, "max_marks": max_marks}
+    return {
+        "id": exemplar_id,
+        "question_number": question_number,
+        "scheme_key": scheme_key,
+        "score": score,
+        "max_marks": max_marks,
+    }
 
 @app.get("/exemplars")
 async def get_exemplars():

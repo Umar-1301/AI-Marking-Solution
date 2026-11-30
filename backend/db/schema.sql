@@ -110,6 +110,26 @@ BEGIN
 END;
 GO
 
+IF COL_LENGTH('dbo.lessons', 'session_submitted_at') IS NULL
+    ALTER TABLE dbo.lessons ADD session_submitted_at DATETIME2(3) NULL;
+GO
+
+IF OBJECT_ID(N'dbo.lesson_uploads', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.lesson_uploads (
+        lesson_id INT NOT NULL REFERENCES dbo.lessons(id),
+        student_id INT NOT NULL REFERENCES dbo.students(id),
+        blob_name NVARCHAR(300) NOT NULL,
+        file_name NVARCHAR(255) NOT NULL,
+        mime_type NVARCHAR(100) NOT NULL,
+        size_bytes INT NOT NULL,
+        page_count INT NOT NULL,
+        uploaded_at DATETIME2(3) NOT NULL CONSTRAINT DF_lesson_uploads_uploaded_at DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT PK_lesson_uploads PRIMARY KEY (lesson_id, student_id)
+    );
+END;
+GO
+
 /* ---- File & OCR tables ---------------------------------------------------- */
 IF OBJECT_ID(N'dbo.student_files', N'U') IS NULL
 BEGIN
@@ -184,8 +204,132 @@ BEGIN
 END;
 GO
 
+-- Added later: the question wording the teacher confirmed for the selected
+-- question. Essay questions are often printed only on the question paper,
+-- not the mark scheme, so extraction can't be relied on to find them; the
+-- teacher confirms (or pastes) it before marking. NULL on lessons created
+-- before this existed -- marking falls back to the scheme's short summary.
+IF COL_LENGTH('dbo.teacher_ocr', 'confirmed_question_text') IS NULL
+BEGIN
+    ALTER TABLE dbo.teacher_ocr
+        ADD confirmed_question_text NVARCHAR(2000) NULL;
+END;
+GO
+
 /* ---- Asynchronous marking jobs ------------------------------------------ */
--- One row represents one attempt to mark one student's work. Service Bus
+-- One job per new mark scheme. The lesson is created only after OCR succeeds,
+-- so class_id and teacher_id identify the upload until lesson_id is available.
+IF OBJECT_ID(N'dbo.mark_scheme_jobs', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.mark_scheme_jobs (
+        job_id        UNIQUEIDENTIFIER NOT NULL
+            CONSTRAINT DF_mark_scheme_jobs_job_id DEFAULT (NEWID()),
+        teacher_id    INT              NOT NULL REFERENCES dbo.teachers(id),
+        class_id      INT              NOT NULL REFERENCES dbo.classes(id),
+        blob_name     NVARCHAR(512)    NULL,
+        blob_etag     NVARCHAR(128)    NULL,
+        file_name     NVARCHAR(255)    NOT NULL,
+        mime_type     NVARCHAR(100)    NOT NULL,
+        lesson_id     INT              NULL REFERENCES dbo.lessons(id),
+        status        NVARCHAR(20)     NOT NULL
+            CONSTRAINT DF_mark_scheme_jobs_status DEFAULT N'awaiting_upload',
+        has_multiple_questions BIT     NULL,
+        error_message NVARCHAR(500)   NULL,
+        created_at    DATETIME2(3)     NOT NULL
+            CONSTRAINT DF_mark_scheme_jobs_created_at DEFAULT (SYSUTCDATETIME()),
+        queued_at     DATETIME2(3)     NULL,
+        processing_at DATETIME2(3)     NULL,
+        ocr_at        DATETIME2(3)     NULL,
+        completed_at  DATETIME2(3)     NULL,
+        owner_id      NVARCHAR(128)    NULL,
+        attempt_id    UNIQUEIDENTIFIER NULL,
+        attempt_count INT              NOT NULL
+            CONSTRAINT DF_mark_scheme_jobs_attempt_count DEFAULT (0),
+        heartbeat_at  DATETIME2(3)     NULL,
+        lease_expires_at DATETIME2(3)  NULL,
+        attempt_deadline_at DATETIME2(3) NULL,
+        recovery_due_at DATETIME2(3)   NULL,
+        recovery_enqueued_at DATETIME2(3) NULL,
+        updated_at    DATETIME2(3)     NOT NULL
+            CONSTRAINT DF_mark_scheme_jobs_updated_at DEFAULT (SYSUTCDATETIME()),
+        CONSTRAINT PK_mark_scheme_jobs PRIMARY KEY (job_id),
+        CONSTRAINT CK_mark_scheme_jobs_status CHECK (
+            status IN (N'awaiting_upload', N'queued', N'processing', N'ocr', N'complete', N'failed')
+        )
+    );
+END;
+GO
+
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'ocr_at') IS NULL
+BEGIN
+    ALTER TABLE dbo.mark_scheme_jobs ADD ocr_at DATETIME2(3) NULL;
+END;
+GO
+
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'owner_id') IS NULL
+    ALTER TABLE dbo.mark_scheme_jobs ADD owner_id NVARCHAR(128) NULL;
+GO
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'attempt_id') IS NULL
+    ALTER TABLE dbo.mark_scheme_jobs ADD attempt_id UNIQUEIDENTIFIER NULL;
+GO
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'attempt_count') IS NULL
+    ALTER TABLE dbo.mark_scheme_jobs ADD attempt_count INT NOT NULL
+        CONSTRAINT DF_mark_scheme_jobs_attempt_count DEFAULT (0);
+GO
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'heartbeat_at') IS NULL
+    ALTER TABLE dbo.mark_scheme_jobs ADD heartbeat_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'lease_expires_at') IS NULL
+    ALTER TABLE dbo.mark_scheme_jobs ADD lease_expires_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'attempt_deadline_at') IS NULL
+    ALTER TABLE dbo.mark_scheme_jobs ADD attempt_deadline_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'recovery_due_at') IS NULL
+    ALTER TABLE dbo.mark_scheme_jobs ADD recovery_due_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.mark_scheme_jobs', 'recovery_enqueued_at') IS NULL
+    ALTER TABLE dbo.mark_scheme_jobs ADD recovery_enqueued_at DATETIME2(3) NULL;
+GO
+
+-- Give attempts started by the previous application version time to finish
+-- during rollout. The recovery scan will reclaim them after this grace period
+-- if they have no heartbeat from a new worker.
+UPDATE dbo.mark_scheme_jobs
+SET lease_expires_at = DATEADD(SECOND, 180, SYSUTCDATETIME())
+WHERE status IN (N'processing', N'ocr') AND lease_expires_at IS NULL;
+GO
+
+-- The table may have been created by an earlier local version of this flow.
+-- Reapply the status constraint to include the OCR phase.
+IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_mark_scheme_jobs_status')
+BEGIN
+    ALTER TABLE dbo.mark_scheme_jobs DROP CONSTRAINT CK_mark_scheme_jobs_status;
+END;
+ALTER TABLE dbo.mark_scheme_jobs ADD CONSTRAINT CK_mark_scheme_jobs_status CHECK (
+    status IN (N'awaiting_upload', N'queued', N'processing', N'ocr', N'complete', N'failed')
+);
+GO
+
+-- Admission timestamps enforce the OCR provider's 10-request rolling-minute
+-- limit across every backend replica. Admission happens just before OCR.
+IF OBJECT_ID(N'dbo.mark_scheme_ocr_admissions', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.mark_scheme_ocr_admissions (
+        attempt_id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+        started_at DATETIME2(3) NOT NULL DEFAULT (SYSUTCDATETIME())
+    );
+END;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE object_id = OBJECT_ID(N'dbo.mark_scheme_ocr_admissions')
+                 AND name = N'IX_mark_scheme_ocr_admissions_started_at')
+    CREATE INDEX IX_mark_scheme_ocr_admissions_started_at
+        ON dbo.mark_scheme_ocr_admissions (started_at);
+GO
+
+-- One row represents one job to mark one student's work, with up to three
+-- processing attempts. Service Bus
 -- delivers the work, while this table is the durable application-level source
 -- of truth used by the worker and the authenticated frontend status route.
 IF OBJECT_ID(N'dbo.marking_jobs', N'U') IS NULL
@@ -193,6 +337,11 @@ BEGIN
     CREATE TABLE dbo.marking_jobs (
         job_id        UNIQUEIDENTIFIER NOT NULL
             CONSTRAINT DF_marking_jobs_job_id DEFAULT (NEWID()),
+        try_id        UNIQUEIDENTIFIER NULL,
+        ocr_retry_pending BIT NOT NULL
+            CONSTRAINT DF_marking_jobs_ocr_retry_pending DEFAULT (0),
+        ocr_try_count INT NOT NULL
+            CONSTRAINT DF_marking_jobs_ocr_try_count DEFAULT (0),
         teacher_id    INT              NOT NULL REFERENCES dbo.teachers(id),
         lesson_id     INT              NOT NULL REFERENCES dbo.lessons(id),
         student_id    INT              NOT NULL REFERENCES dbo.students(id),
@@ -204,9 +353,130 @@ BEGIN
         completed_at  DATETIME2(3)     NULL,
         updated_at    DATETIME2(3)     NOT NULL
             CONSTRAINT DF_marking_jobs_updated_at DEFAULT (SYSUTCDATETIME()),
+        owner_id      NVARCHAR(128)    NULL,
+        attempt_id    UNIQUEIDENTIFIER NULL,
+        attempt_count INT              NOT NULL
+            CONSTRAINT DF_marking_jobs_attempt_count DEFAULT (0),
+        ocr_id        INT              NULL,
+        marking_attempt_count INT      NOT NULL
+            CONSTRAINT DF_marking_jobs_marking_attempt_count DEFAULT (0),
+        marking_dlq_pending BIT        NOT NULL
+            CONSTRAINT DF_marking_jobs_marking_dlq_pending DEFAULT (0),
+        heartbeat_at  DATETIME2(3)     NULL,
+        lease_expires_at DATETIME2(3) NULL,
+        attempt_deadline_at DATETIME2(3) NULL,
+        recovery_due_at DATETIME2(3) NULL,
+        recovery_enqueued_at DATETIME2(3) NULL,
+        error_message NVARCHAR(500) NULL,
         CONSTRAINT PK_marking_jobs PRIMARY KEY (job_id),
         CONSTRAINT CK_marking_jobs_status
-            CHECK (status IN (N'queued', N'processing', N'marking', N'complete'))
+            CHECK (status IN (N'queued', N'processing', N'marking_queued', N'marking', N'complete', N'failed'))
+    );
+END;
+GO
+
+IF COL_LENGTH('dbo.marking_jobs', 'owner_id') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD owner_id NVARCHAR(128) NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'try_id') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD try_id UNIQUEIDENTIFIER NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'ocr_retry_pending') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD ocr_retry_pending BIT NOT NULL
+        CONSTRAINT DF_marking_jobs_ocr_retry_pending DEFAULT (0);
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'ocr_try_count') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD ocr_try_count INT NOT NULL
+        CONSTRAINT DF_marking_jobs_ocr_try_count DEFAULT (0);
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'attempt_id') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD attempt_id UNIQUEIDENTIFIER NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'attempt_count') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD attempt_count INT NOT NULL
+        CONSTRAINT DF_marking_jobs_attempt_count DEFAULT (0);
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'ocr_id') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD ocr_id INT NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'marking_attempt_count') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD marking_attempt_count INT NOT NULL
+        CONSTRAINT DF_marking_jobs_marking_attempt_count DEFAULT (0);
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'marking_dlq_pending') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD marking_dlq_pending BIT NOT NULL
+        CONSTRAINT DF_marking_jobs_marking_dlq_pending DEFAULT (0);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys
+               WHERE name = N'FK_marking_jobs_student_ocr'
+                 AND parent_object_id = OBJECT_ID(N'dbo.marking_jobs'))
+    ALTER TABLE dbo.marking_jobs ADD CONSTRAINT FK_marking_jobs_student_ocr
+        FOREIGN KEY (ocr_id) REFERENCES dbo.student_ocr(id) ON DELETE SET NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes
+               WHERE name = N'UX_marking_jobs_ocr_id'
+                 AND object_id = OBJECT_ID(N'dbo.marking_jobs'))
+    CREATE UNIQUE INDEX UX_marking_jobs_ocr_id
+        ON dbo.marking_jobs (ocr_id) WHERE ocr_id IS NOT NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'heartbeat_at') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD heartbeat_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'lease_expires_at') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD lease_expires_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'attempt_deadline_at') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD attempt_deadline_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'recovery_due_at') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD recovery_due_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'recovery_enqueued_at') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD recovery_enqueued_at DATETIME2(3) NULL;
+GO
+IF COL_LENGTH('dbo.marking_jobs', 'error_message') IS NULL
+    ALTER TABLE dbo.marking_jobs ADD error_message NVARCHAR(500) NULL;
+GO
+IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_marking_jobs_status'
+           AND parent_object_id = OBJECT_ID(N'dbo.marking_jobs'))
+    ALTER TABLE dbo.marking_jobs DROP CONSTRAINT CK_marking_jobs_status;
+ALTER TABLE dbo.marking_jobs ADD CONSTRAINT CK_marking_jobs_status CHECK (
+    status IN (N'queued', N'processing', N'marking_queued', N'marking', N'complete', N'failed')
+);
+GO
+
+IF OBJECT_ID(N'dbo.marking_ocr_tries', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.marking_ocr_tries (
+        try_id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+        job_id UNIQUEIDENTIFIER NOT NULL
+            REFERENCES dbo.marking_jobs(job_id) ON DELETE CASCADE,
+        attempt_id UNIQUEIDENTIFIER NOT NULL,
+        try_number INT NOT NULL,
+        outcome NVARCHAR(20) NOT NULL DEFAULT (N'processing'),
+        started_at DATETIME2(3) NOT NULL DEFAULT (SYSUTCDATETIME()),
+        finished_at DATETIME2(3) NULL
+    );
+    CREATE INDEX IX_marking_ocr_tries_job_id
+        ON dbo.marking_ocr_tries(job_id, try_number);
+END;
+GO
+
+IF OBJECT_ID(N'dbo.marking_ocr_pages', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.marking_ocr_pages (
+        job_id UNIQUEIDENTIFIER NOT NULL REFERENCES dbo.marking_jobs(job_id) ON DELETE CASCADE,
+        page_index INT NOT NULL,
+        source_blob_name NVARCHAR(300) NOT NULL,
+        status NVARCHAR(20) NOT NULL CONSTRAINT DF_marking_ocr_pages_status DEFAULT (N'pending'),
+        attempt_count INT NOT NULL CONSTRAINT DF_marking_ocr_pages_attempts DEFAULT (0),
+        ocr_text NVARCHAR(MAX) NULL,
+        error_message NVARCHAR(500) NULL,
+        updated_at DATETIME2(3) NOT NULL CONSTRAINT DF_marking_ocr_pages_updated DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT PK_marking_ocr_pages PRIMARY KEY (job_id, page_index),
+        CONSTRAINT CK_marking_ocr_pages_index CHECK (page_index >= 0 AND page_index < 30),
+        CONSTRAINT CK_marking_ocr_pages_attempts CHECK (attempt_count BETWEEN 0 AND 3),
+        CONSTRAINT CK_marking_ocr_pages_status CHECK (status IN (N'pending', N'processing', N'retry_needed', N'complete'))
     );
 END;
 GO
@@ -254,6 +524,79 @@ IF COL_LENGTH(N'dbo.marking_results', N'final_result') IS NULL
 BEGIN
     ALTER TABLE dbo.marking_results
     ADD final_result NVARCHAR(MAX) NULL;
+END;
+GO
+
+-- A teacher's review of one marked essay. Holds a snapshot of what the engine
+-- gave (so a review survives the essay being re-marked: re-marking deletes and
+-- re-inserts the marking_results row, which sets marking_result_id to NULL
+-- here rather than blocking or deleting the review). Never stores essay text.
+-- review_mode 'blind': the teacher chose a level before seeing the
+-- suggestion; those reviews are a held-out accuracy check and are kept out of
+-- calibration.
+IF OBJECT_ID(N'dbo.mark_reviews', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.mark_reviews (
+        id                     INT           IDENTITY(1,1) PRIMARY KEY,
+        marking_result_id      INT           NULL REFERENCES dbo.marking_results(id) ON DELETE SET NULL,
+        lesson_id              INT           NOT NULL REFERENCES dbo.lessons(id),
+        student_id             INT           NOT NULL REFERENCES dbo.students(id),
+        teacher_id             INT           NOT NULL REFERENCES dbo.teachers(id),
+        review_mode            NVARCHAR(10)  NOT NULL
+            CONSTRAINT CK_mark_reviews_mode CHECK (review_mode IN (N'normal', N'blind')),
+        outcome                NVARCHAR(10)  NOT NULL
+            CONSTRAINT CK_mark_reviews_outcome CHECK (outcome IN (N'confirmed', N'changed')),
+        scheme_key             NVARCHAR(32)  NULL,
+        engine_combine_mode    NVARCHAR(20)  NULL,
+        engine_runs_per_thread INT           NULL,
+        engine_fine_score      DECIMAL(6,3)  NULL,
+        engine_level           INT           NULL,
+        engine_mark            INT           NOT NULL,
+        engine_max_mark        INT           NOT NULL,
+        engine_marked_at       NVARCHAR(30)  NOT NULL,
+        teacher_level          INT           NOT NULL,
+        teacher_mark           INT           NULL,
+        reason_codes           NVARCHAR(200) NULL,
+        seconds_spent          INT           NULL,
+        reviewed_at            NVARCHAR(30)  NOT NULL
+            CONSTRAINT DF_mark_reviews_reviewed_at DEFAULT (CONVERT(VARCHAR(19), SYSUTCDATETIME(), 120))
+    );
+END;
+GO
+
+-- One review per current marking result. Filtered, because reviews of
+-- earlier (since re-marked) results all have a NULL marking_result_id.
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = N'UX_mark_reviews_marking_result' AND object_id = OBJECT_ID(N'dbo.mark_reviews')
+)
+BEGIN
+    CREATE UNIQUE INDEX UX_mark_reviews_marking_result
+        ON dbo.mark_reviews (marking_result_id) WHERE marking_result_id IS NOT NULL;
+END;
+GO
+
+IF NOT EXISTS (
+    SELECT 1 FROM sys.indexes
+    WHERE name = N'IX_mark_reviews_lesson_student' AND object_id = OBJECT_ID(N'dbo.mark_reviews')
+)
+BEGIN
+    CREATE INDEX IX_mark_reviews_lesson_student ON dbo.mark_reviews (lesson_id, student_id);
+END;
+GO
+
+-- Essays picked at random for a blind check, chosen once per lesson. Keyed by
+-- student (not marking result) so a pick survives the essay being re-marked.
+IF OBJECT_ID(N'dbo.review_blind_picks', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.review_blind_picks (
+        id         INT          IDENTITY(1,1) PRIMARY KEY,
+        lesson_id  INT          NOT NULL REFERENCES dbo.lessons(id),
+        student_id INT          NOT NULL REFERENCES dbo.students(id),
+        picked_at  NVARCHAR(30) NOT NULL
+            CONSTRAINT DF_review_blind_picks_picked_at DEFAULT (CONVERT(VARCHAR(19), SYSUTCDATETIME(), 120)),
+        CONSTRAINT UQ_review_blind_picks UNIQUE (lesson_id, student_id)
+    );
 END;
 GO
 

@@ -31,6 +31,7 @@ openssl rand -hex 32
 It only needs to exist for your local backend to sign/verify session tokens — it doesn't need to match anyone else's value.
 
 For `ai-service/local.env`, set `TORCH_DEVICE` based on your hardware (`mps` for Apple Silicon, `cuda` for Nvidia GPU, `cpu` otherwise).
+Set `DATALAB_API_KEY` for student paper OCR and `DATALAB_MARK_SCHEME_API_KEY` for mark scheme OCR. In Azure, the latter comes from the `datalabmarkschemekey` Key Vault secret referenced by the AI Container App.
 
 ### 3. Run
 
@@ -240,7 +241,7 @@ When deploying to Azure Container Apps, these values will be pulled from Azure K
 
 **Problem**
 
-Azure Container Apps places an ingress proxy in front of every container. Without `trust proxy`, Express reads `req.ip` as the proxy's internal IP address rather than the real client IP. This causes every user's request to appear to come from the same address, which collapses all users into a single rate-limit bucket — the global 100-requests-per-hour limit would be hit immediately under any real load.
+Azure Container Apps places an ingress proxy in front of every container. Without `trust proxy`, Express reads `req.ip` as the proxy's internal IP address rather than the real client IP.
 
 **Fix**
 
@@ -435,7 +436,61 @@ Three new pages: **Home** (class selection, mark scheme upload, NDJSON-driven pr
 | Layer | Control |
 |---|---|
 | Database | Parameterised queries, least-privilege accessors, FK constraints, WAL mode, sqlite file gitignored |
-| Auth | bcrypt + pepper, HMAC email hash, httpOnly+sameSite cookie, JWT 1h expiry, rate limiting, password blacklist |
+| Auth | bcrypt + pepper, HMAC email hash, httpOnly+sameSite cookie, JWT 1h expiry, login attempt lockout, password blacklist |
 | Middleware | inputSecurity (prototype pollution, depth, array, string), file security (MIME + magic byte + size) |
 | Route handlers | Ownership checks on every class/student operation, year validation, duplicate detection |
 | Frontend | React JSX escaping, sanitiseInput + containsHtml + validatePayload before API calls, maxLength on all inputs |
+
+---
+
+### Asynchronous mark scheme uploads
+
+The Home page now creates a `dbo.mark_scheme_jobs` row when **Begin marking** is clicked. SQL generates the job ID. The backend returns a ten-minute SAS URL for `mark-schemes/<teacherId>/<jobId>/source`; the browser uploads the file directly to Blob Storage, then asks the backend to queue the job. The backend confirms the blob exists and sends `{ jobId }` to the `mark-scheme-processing` Service Bus queue. A receiver in the backend downloads the file, calls the OCR service, creates the lesson and OCR rows, and completes the job in one SQL transaction. Home polls `GET /lessons/mark-scheme-jobs/:jobId` for `queued`, `processing`, `ocr`, `complete`, or `failed` and navigates after completion. The previous mark scheme reuse path continues to create lessons without OCR.
+
+For local development, start `mssql`, `azurite`, and `servicebus-emulator`, then run `npm run db:init` and `npm run blob:init` from `backend/`. Recreate the Service Bus emulator after changing `backend/servicebus/config.json` so it loads the new queue. The backend process subscribes to the queue on startup; no additional Docker image is needed.
+
+For Azure, apply the `mark_scheme_jobs` schema to the application SQL database, create a private `mark-schemes` Blob container and `mark-scheme-processing` Service Bus queue, and allow the frontend origin in Storage CORS. Set the frontend container's `BLOB_ORIGIN` to the exact origin of `AZURE_STORAGE_ACCOUNT_URL` so its Content Security Policy permits direct uploads.
+
+### Post-OCR student marking queue
+
+With `MARKING_OCR_BATCH_SIZE > 1`, the worker verifies the OCR page mapping,
+joins pages by student, strips delimiter-like patterns, and sanitises the text.
+It saves that text in `student_ocr`, links the OCR ID to `marking_jobs`, and
+sets `marking_queued` before sending `{ jobId }` to `student-model-marking`.
+The worker's second receiver reads the stored text and calls
+`/mark-with-ocr-text`. It saves the result and sets `complete` in one SQL
+transaction. A worker recovery scan repairs an unsent handoff or expired
+marking attempt. Marking has three total SQL attempts; the third failure is
+dead-lettered. The page-aware OCR path is also used when
+`MARKING_OCR_BATCH_SIZE=1`.
+
+Apply `backend/db/migrations/20261116-student-page-ocr-retry.sql` before
+deploying the updated worker. Locally, run
+`npm run db:migrate:student-page-ocr-retry` from `backend/`. Each original
+student page keeps its index, OCR text, and a maximum of three OCR attempts
+in `marking_ocr_pages`. Empty or page-specific failures retry as individual
+pages. Marking starts only after every page has text; after three unsuccessful
+tries the student's job fails with the affected page number. This uses the
+existing student marking queue and post-OCR marking queue.
+The post-OCR SQL limit is ten active marking attempts per teacher, while the
+receiver can hold more messages so two teachers can use their own slots.
+
+Set `STUDENT_OCR_RETRY_ENABLED=true` on both backend and worker after applying
+the OCR retry schema (`try_id`, `ocr_retry_pending`, `ocr_try_count`, and
+`marking_ocr_tries`) for older queued OCR retries. New page-level retries
+run inside the worker and persist each result in `marking_ocr_pages`; they do
+not require another Service Bus queue. Azure continues to use each service's
+managed identity. A request-wide page-mapping error is retried without
+accepting unverified text from that OCR request.
+
+Locally, apply `npm run db:migrate:post-ocr-marking` from `backend/` and reload
+the Service Bus emulator to load `backend/servicebus/config.json`. Reloading
+this emulator rebuilds its own queue databases, so drain local messages first.
+The emulator limits queue TTL to one hour; the worker's local SQL safety
+recheck republishes a still-queued job after 45 minutes. Azure uses a four-day
+queue TTL and a 24-hour safety recheck.
+For Azure, apply `backend/db/migrations/20261110-post-ocr-marking-queue.sql`
+before deploying the worker and backend, then provision the Terraform queue
+and queue-scoped worker Data Sender role. The worker retains its existing
+receiver role. Queue lock and SQL lease are five minutes; the worker heartbeats
+every 30 seconds and scans recovery every 60 seconds.
