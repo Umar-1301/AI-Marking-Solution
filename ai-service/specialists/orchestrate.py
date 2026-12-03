@@ -110,7 +110,7 @@ def mark_ao_with_specialists(
     question: str,
     essay_text: str,
     ao: dict,
-    engine: str = ENGINE_CURRENT,
+    engine: str = ENGINE_GENERAL,
     holistic_level: int | None = None,
     examples: list[dict] | None = None,
 ) -> dict:

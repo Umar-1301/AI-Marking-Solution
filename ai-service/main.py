@@ -49,7 +49,6 @@ from rag_service import (
 )
 from security import ms_ocr_sanitisation
 from specialists.orchestrate import (
-    ENGINE_CURRENT,
     ENGINE_GENERAL,
     general_engine_ao,
     mark_ao_with_specialists,
@@ -524,8 +523,6 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
     # single-call final marking. Anything with several AOs, point-based
     # questions (stored with no level threads, e.g. Q1), or descriptor IDs
     # the climbing code can't parse keeps using the existing pipeline below.
-    # AO4 stays on the AO4-tuned "current" engine unless
-    # SPECIALIST_AO4_ENGINE=general -- kept until the two are compared.
     specialist_ao = None
     try:
         _probe_thread_extraction = _json.loads(thread_extraction)
@@ -534,10 +531,7 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
     except (TypeError, _json.JSONDecodeError):
         specialist_ao = None
     use_specialists = specialist_ao is not None
-    if use_specialists and specialist_ao[0] == "AO4":
-        specialist_engine = os.getenv("SPECIALIST_AO4_ENGINE", ENGINE_CURRENT)
-    else:
-        specialist_engine = ENGINE_GENERAL
+    specialist_engine = ENGINE_GENERAL
 
     cost_tracker.set_stage("holistic")
     raw = generate_llm_response(
@@ -578,11 +572,7 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
                 ao=ao,
                 engine=specialist_engine,
                 holistic_level=_holistic_level(raw),
-                examples=(
-                    get_examples_by_band(scheme_key, exclude_texts=(raw_text,))
-                    if specialist_engine == ENGINE_GENERAL
-                    else None
-                ),
+                examples=get_examples_by_band(scheme_key, exclude_texts=(raw_text,)),
             )
             final_result = resolve_specialist_final_result(specialist_result, ao["threads"])
         except (ValueError, TypeError, KeyError, _json.JSONDecodeError) as e:

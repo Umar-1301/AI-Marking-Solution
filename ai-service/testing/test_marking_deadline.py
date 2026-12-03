@@ -193,6 +193,7 @@ class SharedMarkingPathTests(unittest.TestCase):
             ), self._patches(calls))
         self.assertEqual(error.exception.status_code, 504)
         self.assertEqual(calls[0]["question"], "How does the writer create tension?")
+        self.assertEqual(calls[0]["engine"], "general")
 
     def test_single_file_path_uses_the_same_marking(self):
         calls = []
