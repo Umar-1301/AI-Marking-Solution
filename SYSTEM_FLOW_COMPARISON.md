@@ -146,11 +146,10 @@ After holistic marking, AI examines the selected question's `thread_extraction`:
 | --- | --- | --- |
 | Exactly one AO, level-based threads with supported descriptor IDs | Specialist engine | Holistic result retained; aggregation marked `skipped`; independent thread results combined into `final_result` |
 | Multiple AOs, point-based question, missing threads/band marks, malformed descriptor IDs | Original aggregation plus final marking | Uses the Azure-branch path with added evidence checks and the confirmed question |
-| Eligible AO4 with default settings | AO4 `current` specialist engine | Dedicated A/B/C prompts; B and C use three-sample median checks; A normally uses one call |
-| Other eligible AO, or AO4 with `SPECIALIST_AO4_ENGINE=general` | General specialist engine | Shared per-thread prompt, three samples per thread; holistic level helps break thread-level ties |
+| Any eligible single-AO question, including AO4 | General specialist engine | Shared per-thread prompt, three samples per thread; holistic level helps break thread-level ties |
 | General engine with `SPECIALIST_COMBINE=calibrated` **and** a matching scheme fingerprint in `calibrations.json` | Calibrated general engine | Six samples per thread and teacher-trained score boundaries; unmatched schemes fall back to vote |
 
-Eligibility and routing live in `ai-service/specialists/orchestrate.py` and `ai-service/main.py`. AO4's default is `current`; `SPECIALIST_COMBINE` defaults to `vote`. The shipped calibration file contains one AO4 scheme, so calibrated behavior is not a general guarantee for new schemes.
+Eligibility and routing live in `ai-service/specialists/orchestrate.py` and `ai-service/main.py`. Live marking always uses the general specialist engine for eligible questions; the older AO4 `current` engine remains available only to the experiment script when explicitly selected. `SPECIALIST_COMBINE` defaults to `vote`. The shipped calibration file contains one AO4 scheme, so calibrated behavior is not a general guarantee for new schemes.
 
 Each specialist evaluates **one marking thread** against the student answer. Responses describe step-by-step evidence for ascending descriptor levels. Deterministic code verifies that cited quotes occur in the OCR text, stops climbing at the first unsupported step, and combines thread levels. The general engine may use the holistic level only to resolve a tie; it does not replace the thread assessments. `resolve_specialist_final_result` reshapes this into the existing final-result envelope: score, band, evidence, a teacher-review flag, and an internal engine block. See `ai-service/specialists/steps.py`, `quote_match.py`, `combine.py`, `resolve.py`.
 

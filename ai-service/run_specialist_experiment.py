@@ -85,7 +85,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--ids", default=None, help="comma-separated record ids, e.g. the smoke set")
-    parser.add_argument("--engine", default="current", choices=["current", "general"])
+    parser.add_argument("--engine", default="general", choices=["current", "general"])
     parser.add_argument("--no-examples", action="store_true", help="general engine without the example store")
     parser.add_argument("--out", default=None, help="save per-essay results as JSON (for compare_engines.py)")
     args = parser.parse_args()
