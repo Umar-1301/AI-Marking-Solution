@@ -28,6 +28,20 @@ const COMBINE_MODES = new Set(['calibrated', 'vote', 'current'])
 const SCHEME_KEY = /^[0-9a-f]{16}$/
 const smallInt = (value, min, max) => Number.isInteger(value) && value >= min && value <= max
 
+function coversMergedQuote(quote, ids, evidenceById) {
+    const spans = ids.map(id => {
+        const source = evidenceById.get(id)?.quote
+        const start = source ? quote.indexOf(source) : -1
+        return { start, end: start + (source?.length ?? 0) }
+    }).sort((left, right) => left.start - right.start)
+    let covered = 0
+    for (const span of spans) {
+        if (span.start < 0 || span.start > covered) return false
+        covered = Math.max(covered, span.end)
+    }
+    return covered === quote.length
+}
+
 // The specialist engine's review/calibration details. Optional: anything
 // missing or malformed drops the whole block (null) without invalidating the
 // mark itself. fineScore and schemeKey are internal -- stored for
@@ -193,8 +207,65 @@ export function sanitizeFinalResult(value) {
     }
     if (result.score > 0 && evidence.length === 0) return invalid
 
+    // This is display-only text. Invalid or missing feedback never changes
+    // the validated mark or the original evidence mapping above.
+    const quoteFeedback = []
+    const evidenceById = new Map(evidence.map(item => [item.evidenceId, item]))
+    const assignedIds = new Set()
+    if (Array.isArray(value.quote_feedback)) {
+        for (const item of value.quote_feedback.slice(0, evidence.length)) {
+            if (!isObject(item) || !Array.isArray(item.evidence_ids)
+                || item.evidence_ids.length === 0) continue
+            const ids = item.evidence_ids.map(text)
+            const quote = item.quote
+            if (!text(quote) || !text(item.summary)
+                || !text(item.explanation) || text(item.summary).length > 240
+                || text(item.explanation).length > 240
+                || new Set(ids).size !== ids.length
+                || ids.some(id => assignedIds.has(id))
+                || !coversMergedQuote(quote, ids, evidenceById)) continue
+            ids.forEach(id => assignedIds.add(id))
+            quoteFeedback.push({
+                evidenceIds: ids,
+                quote,
+                summary: text(item.summary),
+                explanation: text(item.explanation),
+            })
+        }
+    }
+
+    // Independent teacher-facing synopsis. Invalid comments are discarded
+    // without changing the fixed mark or the quote feedback above.
+    const threadComments = []
+    const positions = new Set(['strongest', 'joint_strongest', 'weakest', 'joint_weakest', 'middle', 'similar'])
+    const expectedThreads = result.engine?.threads
+    if (Array.isArray(value.thread_comments)
+        && Array.isArray(expectedThreads)
+        && value.thread_comments.length === expectedThreads.length) {
+        const keys = new Set()
+        for (const [index, item] of value.thread_comments.entries()) {
+            const key = text(item?.thread_key)
+            const label = text(item?.label)
+            const comment = text(item?.comment)
+            const relativePosition = item?.relative_position ?? null
+            if (!key || key.length > 30 || keys.has(key)
+                || !label || label !== text(expectedThreads[index]?.label)
+                || !comment || comment.length > 400
+                || (relativePosition !== null && !positions.has(relativePosition))) {
+                threadComments.length = 0
+                break
+            }
+            keys.add(key)
+            threadComments.push({ threadKey: key, label: label.slice(0, 100), relativePosition, comment })
+        }
+    }
+
     return {
         status: 'complete',
+        ...(quoteFeedback.length > 0 ? { quoteFeedback } : {}),
+        ...(threadComments.length > 0 ? { threadComments } : {}),
+        ...(text(value.level_summary).length > 0 && text(value.level_summary).length <= 140
+            ? { levelSummary: text(value.level_summary) } : {}),
         result: {
             score: result.score,
             originalScore: result.original_score,

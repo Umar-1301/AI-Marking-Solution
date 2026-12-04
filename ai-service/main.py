@@ -53,6 +53,7 @@ from specialists.orchestrate import (
     general_engine_ao,
     mark_ao_with_specialists,
 )
+from specialists.feedback import generate_quote_feedback
 from specialists.resolve import resolve_specialist_final_result
 from validation.mark_int_validation import validate_mark_totals
 from transformations.segment_transormation import transform_segment_mark_scheme
@@ -563,11 +564,12 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
                 "threads": ao_raw["threads"],
             }
             scheme = _json.loads(scheme_text)
+            selected_question = question_text or scheme.get("description", "")
             cost_tracker.set_stage("specialists")
             # Every specialist call inside is bounded by the deadline set in
             # _mark_student_text (llm_service.marking_deadline).
             specialist_result = mark_ao_with_specialists(
-                question=question_text or scheme.get("description", ""),
+                question=selected_question,
                 essay_text=raw_text,
                 ao=ao,
                 engine=specialist_engine,
@@ -581,6 +583,26 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
         except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError) as e:
             final_result = {"status": "failed", "reason": str(e)}
             print("[FINAL MARKING] Failed (specialists): result could not be verified", flush=True)
+        if final_result["status"] == "complete":
+            # The mark and evidence are fixed before this optional call. Leave
+            # enough of the worker deadline to return and store them even if
+            # feedback times out or its response fails validation.
+            feedback_deadline = min(deadline - 15, time.monotonic() + 20)
+            if feedback_deadline > time.monotonic() + 1:
+                try:
+                    cost_tracker.set_stage("feedback")
+                    with marking_deadline(feedback_deadline):
+                        feedback = generate_quote_feedback(
+                            selected_question, specialist_result, ao["threads"], student_text
+                        )
+                    if feedback["quote_feedback"]:
+                        final_result["quote_feedback"] = feedback["quote_feedback"]
+                    if feedback["thread_comments"]:
+                        final_result["thread_comments"] = feedback["thread_comments"]
+                    if feedback.get("level_summary"):
+                        final_result["level_summary"] = feedback["level_summary"]
+                except Exception as exc:
+                    print(f"[FEEDBACK] optional generation skipped reason={type(exc).__name__}", flush=True)
     else:
         try:
             rubric_breakdown = raw.get("rubric_breakdown", [])

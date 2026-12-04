@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { sanitizeAIResult } from '../utils/sanitize.js'
 import { feedbackResult } from '../../frontend/src/utils/feedbackResult.js'
+import { buildEvidenceCards } from '../../frontend/src/utils/evidenceFeedback.js'
 
 const final = () => ({ status: 'complete', result: {
     score: 2, max_score: 6, original_max_score: 6, max_score_delta: 0,
@@ -44,11 +45,98 @@ test('new result survives sanitisation independently of the old grade and drives
     assert.equal(view.studentText, 'Stored OCR')
 })
 
-test('legacy and failed results fall back explicitly; empty final evidence never mixes in old evidence', () => {
+test('supplemental feedback merges overlapping quote spans without changing saved evidence', () => {
+    const raw = final()
+    raw.result.evidence[0].quote = 'The storm hides the path.'
+    raw.result.evidence[1].quote = 'storm hides the path'
+    raw.quote_feedback = [{
+        evidence_ids: ['e1', 'e2'], quote: 'The storm hides the path.',
+        summary: 'Danger in the setting',
+        explanation: 'The setting creates danger and supports a judgement about risk.',
+    }]
+    const sanitised = sanitizeAIResult({ final_result: raw, student_ocr_text: 'The storm hides the path.' })
+    const view = feedbackResult({ result: sanitised, finalResult: sanitised.finalResult })
+    assert.equal(sanitised.finalResult.result.score, 2)
+    assert.equal(sanitised.finalResult.result.evidence.length, 12)
+    assert.deepEqual(sanitised.finalResult.result.evidence.slice(0, 2).map(item => item.evidenceId), ['e1', 'e2'])
+    assert.deepEqual(view.quoteFeedback[0].evidenceIds, ['e1', 'e2'])
+    const cards = buildEvidenceCards(view.evidenceResult.evidence, view.quoteFeedback)
+    assert.equal(cards.length, 1)
+    assert.deepEqual(cards[0].evidenceIds, ['e1', 'e2'])
+    assert.equal(cards[0].explanation, raw.quote_feedback[0].explanation)
+})
+
+test('a combined feedback quote cannot add text outside the original evidence spans', () => {
+    const raw = final()
+    raw.result.evidence[0].quote = 'The storm hides the path.'
+    raw.result.evidence[1].quote = 'storm hides the path'
+    raw.quote_feedback = [{
+        evidence_ids: ['e1', 'e2'], quote: 'Invented text. The storm hides the path.',
+        summary: 'You explain the danger.',
+        explanation: 'Develop your view of the setting.',
+    }]
+    const clean = sanitizeAIResult({ final_result: raw }).finalResult
+    assert.equal(clean.status, 'complete')
+    assert.equal(clean.result.score, 2)
+    assert.equal(clean.quoteFeedback, undefined)
+})
+
+test('thread comments are separate from the mark and old specialist reasons', () => {
+    const raw = final()
+    raw.level_summary = 'Your ideas are strongest, while limited judgement holds this response back.'
+    raw.result.engine = {
+        level: 2, mark: 2, max_mark: 6, combine_mode: 'vote', runs_per_thread: 3,
+        fine_score: null, scheme_key: null, borderline: false, borderline_levels: null,
+        threads: [
+            { label: 'Ideas', reason: 'Old specialist wording.' },
+            { label: 'Judgement', reason: 'Old specialist wording.' },
+        ],
+    }
+    raw.thread_comments = [
+        { thread_key: 'a', label: 'Ideas', relative_position: 'strongest',
+          comment: 'Your ideas are strongest because you explain danger through the setting.' },
+        { thread_key: 'b', label: 'Judgement', relative_position: 'weakest',
+          comment: 'Your judgement is weakest because it is less developed.' },
+    ]
+    const clean = sanitizeAIResult({ final_result: raw }).finalResult
+    assert.equal(clean.status, 'complete')
+    assert.equal(clean.result.score, 2)
+    assert.equal(clean.levelSummary, raw.level_summary)
+    assert.equal(feedbackResult({ result: {}, finalResult: clean }).levelSummary, raw.level_summary)
+    assert.equal(clean.result.engine.threads[0].reason, 'Old specialist wording.')
+    assert.equal(clean.threadComments.length, 2)
+    assert.equal(clean.threadComments[1].label, 'Judgement')
+    assert.equal(clean.threadComments[1].relativePosition, 'weakest')
+    assert.equal(feedbackResult({ result: {}, finalResult: clean }).threadComments[1].comment,
+        raw.thread_comments[1].comment)
+
+    raw.thread_comments[1].label = 'Invented label'
+    const invalid = sanitizeAIResult({ final_result: raw }).finalResult
+    assert.equal(invalid.status, 'complete')
+    assert.equal(invalid.result.score, 2)
+    assert.equal(invalid.threadComments, undefined)
+})
+
+test('invalid supplemental feedback is ignored while the mark and evidence remain complete', () => {
+    const raw = final()
+    raw.quote_feedback = [{
+        evidence_ids: ['e1', 'missing'], quote: 'The word "silent" hints ~~at the~~ dread.',
+        summary: 'A view', explanation: 'The quotation supports the student’s judgement.',
+    }]
+    const result = sanitizeAIResult({ final_result: raw }).finalResult
+    assert.equal(result.status, 'complete')
+    assert.equal(result.result.score, 2)
+    assert.equal(result.result.evidence.length, 12)
+    assert.equal(result.quoteFeedback, undefined)
+    assert.equal(buildEvidenceCards(result.result.evidence).length, 0)
+})
+
+test('legacy and failed results keep the mark but show no old quote feedback', () => {
     const row = { result: { score: 5 }, aggregation: { status: 'complete', result: { evidence: ['old'] } } }
     assert.equal(feedbackResult(row).result.score, 5)
     const failed = feedbackResult({ ...row, finalResult: { status: 'failed' } })
     assert.equal(failed.result.score, 5)
+    assert.equal(failed.evidenceResult, null)
     assert.equal(failed.finalUnavailable, true)
     const current = feedbackResult({ ...row, finalResult: { status: 'complete', result: { score: 0, evidence: [] } } })
     assert.equal(current.result.score, 0)

@@ -1,5 +1,5 @@
 // Finds evidence quotes in a student's essay and splits the text into plain
-// and highlighted runs. Shared by AggregationEvidenceEssay (Feedback page)
+// and highlighted runs. Shared by FeedbackScript (Feedback page)
 // and the teacher review screen.
 
 function normalise(value) {

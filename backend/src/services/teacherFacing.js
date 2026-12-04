@@ -76,10 +76,33 @@ export function teacherFacingResult(result) {
 // shown, so it is dropped rather than cleaned.
 export function teacherFacingEnvelope(envelope) {
     if (!envelope || typeof envelope !== 'object') return envelope
-    const { modelResult: _raw, ...rest } = stripEngineInternals(envelope)
+    const { modelResult: _raw, quoteFeedback, threadComments, levelSummary, ...rest } = stripEngineInternals(envelope)
+    const cleanedQuoteFeedback = Array.isArray(quoteFeedback)
+        ? quoteFeedback.map(item => ({
+            evidenceIds: item.evidenceIds,
+            quote: item.quote,
+            summary: teacherText(item.summary),
+            explanation: teacherText(item.explanation),
+        })).filter(item => item.summary && item.explanation)
+        : []
+    const mappedThreadComments = Array.isArray(threadComments)
+        ? threadComments.map(item => ({
+            label: item.label,
+            relativePosition: item.relativePosition ?? null,
+            comment: teacherText(item.comment),
+        }))
+        : []
+    const cleanedThreadComments = mappedThreadComments.length > 0
+        && mappedThreadComments.every(item => item.label && item.comment)
+        ? mappedThreadComments : []
     return {
         ...rest,
         ...(typeof rest.reason === 'string' && { reason: teacherText(rest.reason) }),
         ...(rest.result && { result: teacherFacingResult(rest.result) }),
+        ...(cleanedQuoteFeedback.length > 0 && { quoteFeedback: cleanedQuoteFeedback }),
+        ...(cleanedThreadComments.length > 0 && { threadComments: cleanedThreadComments }),
+        ...(typeof levelSummary === 'string' && teacherText(levelSummary) && {
+            levelSummary: teacherText(levelSummary),
+        }),
     }
 }
