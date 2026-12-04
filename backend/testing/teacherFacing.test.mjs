@@ -48,3 +48,32 @@ test('teacherFacingEnvelope also strips engine internals, and passes failures th
     assert.equal(teacherFacingEnvelope(null), null)
     assert.equal(teacherFacingResult(null), null)
 })
+
+test('teacher-facing quote feedback stays separate from the marked evidence', () => {
+    const result = teacherFacingEnvelope({
+        status: 'complete',
+        result: { score: 5, evidence: [{ evidenceId: 'a-1', quote: 'The path is hidden.', summary: 'Original.', explanation: 'Original.' }] },
+        quoteFeedback: [{
+            evidenceIds: ['a-1'], quote: 'The path is hidden.',
+            summary: 'Danger is clearer',
+            explanation: 'The hidden path makes the risk concrete. Level 2 was awarded.',
+        }],
+        threadComments: [
+            { threadKey: 'a', label: 'Ideas', relativePosition: 'strongest',
+              comment: 'Your ideas are the strongest part of this response.' },
+            { threadKey: 'b', label: 'Judgement', relativePosition: 'weakest',
+              comment: 'Your judgement needs more detail. Level 2 was awarded.' },
+        ],
+        levelSummary: 'Your ideas are strongest, while limited judgement holds this response back.',
+    })
+    assert.equal(result.result.score, 5)
+    assert.equal(result.result.evidence[0].explanation, 'Original.')
+    assert.equal(result.quoteFeedback[0].explanation, 'The hidden path makes the risk concrete.')
+    assert.equal(result.levelSummary, 'Your ideas are strongest, while limited judgement holds this response back.')
+    assert.deepEqual(result.threadComments, [
+        { label: 'Ideas', relativePosition: 'strongest',
+          comment: 'Your ideas are the strongest part of this response.' },
+        { label: 'Judgement', relativePosition: 'weakest',
+          comment: 'Your judgement needs more detail.' },
+    ])
+})

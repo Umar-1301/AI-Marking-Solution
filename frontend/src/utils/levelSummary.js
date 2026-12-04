@@ -1,0 +1,27 @@
+// Results marked before level summaries existed: the strongest and weakest
+// skills from the per-skill comments, a line each, or the only comment there is.
+function fromThreadComments(threadComments) {
+  const comments = threadComments ?? []
+  const strongest = comments.find(item => item.relativePosition === 'strongest')
+  const weakest = comments.find(item => item.relativePosition === 'weakest')
+  if (strongest && weakest) {
+    return [
+      { label: 'Strongest', text: strongest.label },
+      { label: 'Weakest', text: weakest.label },
+    ]
+  }
+  return comments[0]?.comment ? [{ label: null, text: comments[0].comment }] : []
+}
+
+// The "why this level" shown beside a student's name on the Feedback page,
+// as lines of { label, text } (each line starts on its own; [] when there's
+// nothing to show). It explains the AI's awarded band, so once a teacher has
+// moved the band it's hidden: it would justify a level the script no longer
+// has. `view` is utils/scoreView.js.
+export function whyThisLevel({ result, view, levelSummary = '', threadComments = [] }) {
+  const bandChangedByTeacher = view.singleAo && view.checkedByTeacher
+    && view.levels[0]?.band !== result.breakdown?.[0]?.awardedBand
+  if (bandChangedByTeacher) return []
+  if (levelSummary) return [{ label: null, text: levelSummary }]
+  return fromThreadComments(threadComments)
+}

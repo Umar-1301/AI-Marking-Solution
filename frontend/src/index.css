@@ -1459,17 +1459,6 @@ body::after {
 }
 
 /* ── Student feedback list — each result is its own card, not a table row ── */
-.student-feedback-list {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.student-feedback-row {
-  display: flex;
-  flex-direction: column;
-}
-
 .student-marking-feedback-placeholder {
   font-size: 0.82rem;
   color: var(--text-muted);
@@ -5153,42 +5142,6 @@ body::after {
   padding-top: 16px;
 }
 
-/* ── Essay reveal toggle ───────────────────────────────────────────────── */
-.essay-toggle-btn {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  margin-top: 20px;
-  padding: 10px 14px;
-  font-size: 0.78rem;
-  font-weight: 600;
-  color: var(--accent-light);
-  background: none;
-  border: 1px dashed var(--border-hover);
-  border-radius: 10px;
-  cursor: pointer;
-  text-align: left;
-  transition: border-color 0.15s, background 0.15s, color 0.15s;
-}
-
-.essay-toggle-btn::after {
-  content: '▾';
-  color: var(--text-muted);
-  font-size: 0.7rem;
-  margin-left: 12px;
-}
-
-.essay-toggle-btn[aria-expanded="true"]::after {
-  content: '▴';
-}
-
-.essay-toggle-btn:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-2);
-}
-
 /* ── Annotated Essay ────────────────────────────────────────────────────── */
 .annotated-essay-wrap {
   margin-top: 20px;
@@ -5525,16 +5478,6 @@ body::after {
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-}
-
-.descriptor-evidence-details {
-  margin-top: 12px;
-}
-
-.descriptor-evidence-details > summary {
-  cursor: pointer;
-  color: var(--text-secondary);
-  font-size: 0.8rem;
 }
 
 .descriptor-evidence-unmatched-note {
@@ -6077,29 +6020,6 @@ body::after {
   }
 }
 
-/* ── Feedback: one reason per skill (components/ResultCard.jsx) ── */
-.breakdown-skill-reasons {
-  list-style: none;
-  margin-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.breakdown-skill-reasons li {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 0.82rem;
-  line-height: 1.5;
-  color: var(--text-secondary);
-}
-
-.breakdown-skill-label {
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
 /* Compact navigation: centred brand with a menu on the left. Keep this
    media condition aligned with hooks/useCompactView.js. */
 @media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
@@ -6576,3 +6496,720 @@ body::after {
   font-size: 0.8rem;
   color: var(--text-muted);
 }
+
+/* ── Feedback page: one row per script ───────────────────────────────────
+   pages/StudentFeedback.jsx with components/FeedbackRow.jsx,
+   FeedbackScript.jsx and FeedbackOverall.jsx. Closed rows are for skimming
+   a class's marks; an open row is the reading surface (serif essay, capped
+   measure) with a quiet panel beside it. Orange marks quoted evidence and
+   its numbered feedback; the mark's colour carries its band. */
+.feedback-page {
+  max-width: 1120px;
+  padding-top: 28px;
+}
+
+/* Three columns with the title in the middle one, so "Feedback" sits on the
+   page's centre line however wide the back button or the key is. */
+.feedback-topbar {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 28px;
+}
+
+.feedback-topbar .feedback-back {
+  justify-self: start;
+}
+
+.feedback-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 6px 14px 6px 10px;
+  border: 1px solid var(--border-hover);
+  border-radius: 99px;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+
+.feedback-back:hover {
+  border-color: var(--accent);
+}
+
+.feedback-back svg {
+  width: 14px;
+  height: 14px;
+}
+
+.feedback-title {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  text-align: center;
+}
+
+.feedback-heading {
+  font-family: 'Fraunces', Georgia, serif;
+  font-optical-sizing: auto;
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.feedback-count {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.feedback-topbar-end {
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+/* Class-wide: one slim line above the list. */
+.feedback-banner {
+  margin-bottom: 16px;
+  padding: 8px 10px 8px 18px;
+  border-radius: 12px;
+}
+
+.feedback-banner p {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  font-size: 0.8rem;
+}
+
+.feedback-banner strong {
+  font-size: 0.85rem;
+}
+
+.feedback-banner .review-entry-btn,
+.feedback-row--blind .review-entry-btn {
+  padding: 5px 12px;
+  font-size: 0.78rem;
+}
+
+/* ── Rows ── */
+.feedback-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.feedback-row {
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--card);
+  transition: border-color 0.15s;
+}
+
+.feedback-row:not(.is-open):hover,
+.feedback-row.is-open {
+  border-color: var(--border-hover);
+}
+
+.feedback-row-heading {
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+/* Name | why this level | level | mark | chevron. Fixed outer columns keep
+   every row's reason, level and mark starting at the same place, so they
+   read straight down the class. */
+.feedback-row-toggle {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr) auto 104px 18px;
+  align-items: center;
+  gap: 20px;
+  width: 100%;
+  padding: 20px 22px 20px 24px;
+  border: 0;
+  border-radius: 16px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* Name on its own line, any tags on the line below it. */
+.feedback-row-who {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.feedback-row-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.feedback-row-name {
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.feedback-row-why {
+  padding-left: 20px;
+  border-left: 1px solid var(--border);
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.feedback-row-why:empty {
+  border-left: 0;
+}
+
+/* Strongest and Weakest each start their own line. */
+.feedback-row-why-line {
+  display: block;
+}
+
+.feedback-row-why-line + .feedback-row-why-line {
+  margin-top: 4px;
+}
+
+.feedback-row-why-label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.feedback-row-levels {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.feedback-row-level {
+  padding: 4px 10px;
+  border: 1px solid var(--border-hover);
+  border-radius: 99px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.feedback-row-score {
+  justify-self: end;
+  font-size: 1.5rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.feedback-row-max {
+  font-size: 0.85rem;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--text-muted);
+}
+
+.feedback-tone--high { color: var(--success); }
+.feedback-tone--mid  { color: var(--warning); }
+.feedback-tone--low  { color: var(--error); }
+
+.feedback-row-chevron {
+  width: 18px;
+  height: 18px;
+  color: var(--text-muted);
+  transition: transform 0.2s, color 0.15s;
+}
+
+.feedback-row-toggle:hover .feedback-row-chevron {
+  color: var(--text-primary);
+}
+
+.feedback-row.is-open .feedback-row-chevron {
+  transform: rotate(180deg);
+}
+
+.feedback-tag {
+  padding: 2px 9px;
+  border: 1px solid var(--border-hover);
+  border-radius: 99px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.feedback-tag--check {
+  color: var(--warning);
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.35);
+}
+
+.feedback-tag--checked {
+  color: var(--success);
+  background: var(--success-bg);
+  border-color: var(--success-border);
+}
+
+.feedback-tag--wrong {
+  color: var(--error);
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
+
+/* Same name column as a marked row, with the review link at the far end. */
+.feedback-row-blind {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 20px;
+  padding: 20px 22px 20px 24px;
+}
+
+.feedback-row-blind .review-entry-btn {
+  grid-column: 3;
+}
+
+.feedback-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px 24px 28px;
+  border-top: 1px solid var(--border);
+}
+
+.feedback-row-body .wrong-question-warning,
+.feedback-row-notice {
+  margin: 0;
+}
+
+/* ── Open row: essay and panel ── */
+.feedback-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: 32px;
+  align-items: start;
+}
+
+.feedback-essay {
+  padding: 8px 0 0 12px;
+}
+
+.feedback-essay .annotated-section-label {
+  margin-bottom: 16px;
+}
+
+.feedback-prose {
+  /* About 75 characters a line. In em, not ch: Fraunces' wide "0" makes
+     ch overshoot. */
+  max-width: 34em;
+  font-family: 'Fraunces', Georgia, serif;
+  font-optical-sizing: auto;
+  font-size: 1.05rem;
+  line-height: 1.9;
+  color: rgba(255, 255, 255, 0.92);
+  /* pre-line, not pre-wrap: keeps the student's line breaks but drops the
+     space at each wrap, so an underline never trails past the last word. */
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+/* One colour per quote, in order, shared by its underline, marker and card
+   (see QUOTE_COLOURS in FeedbackScript.jsx). The number beside each quote
+   carries the same pairing for anyone who can't tell the colours apart.
+   --quote-tint marks the selected passage; --quote-wash the selected card. */
+.feedback-quote--1 { --quote: #34d399; --quote-tint: rgba(52, 211, 153, 0.18);  --quote-wash: rgba(52, 211, 153, 0.07); }
+.feedback-quote--2 { --quote: #3b82f6; --quote-tint: rgba(59, 130, 246, 0.22);  --quote-wash: rgba(59, 130, 246, 0.08); }
+.feedback-quote--3 { --quote: #fde047; --quote-tint: rgba(253, 224, 71, 0.16);  --quote-wash: rgba(253, 224, 71, 0.06); }
+.feedback-quote--4 { --quote: #ff8a4d; --quote-tint: rgba(255, 138, 77, 0.18);  --quote-wash: rgba(255, 138, 77, 0.07); }
+.feedback-quote--5 { --quote: #f472b6; --quote-tint: rgba(244, 114, 182, 0.18); --quote-wash: rgba(244, 114, 182, 0.07); }
+.feedback-quote--6 { --quote: #7dd3fc; --quote-tint: rgba(125, 211, 252, 0.18); --quote-wash: rgba(125, 211, 252, 0.07); }
+.feedback-quote--7 { --quote: #f5f5f7; --quote-tint: rgba(245, 245, 247, 0.14); --quote-wash: rgba(245, 245, 247, 0.05); }
+
+.feedback-highlight {
+  border-radius: 3px;
+  text-decoration-line: underline;
+  text-decoration-color: var(--quote, var(--accent-2));
+  text-decoration-thickness: 2px;
+  text-underline-offset: 5px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition: background-color 0.15s;
+}
+
+.feedback-highlight.is-shown {
+  background: var(--quote-tint, var(--accent-soft));
+}
+
+.feedback-marker,
+.feedback-step-number {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--quote, var(--accent-2));
+  color: var(--bg);
+  font-family: 'Sora', sans-serif;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.feedback-marker {
+  width: 18px;
+  height: 18px;
+  /* Tight on the right: a quote often stops just before a comma or full stop. */
+  margin: 0 1px 0 5px;
+  border: 0;
+  font-size: 0.66rem;
+  vertical-align: 2px;
+  cursor: pointer;
+  transition: box-shadow 0.15s;
+}
+
+.feedback-marker:hover,
+.feedback-marker.is-shown {
+  box-shadow: 0 0 0 3px var(--quote-tint, var(--accent-soft));
+}
+
+.feedback-empty {
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.feedback-panel {
+  position: sticky;
+  top: 88px;
+  max-height: calc(100vh - 112px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  /* Room for focus rings inside the scroll box. */
+  margin: -3px;
+  padding: 3px;
+  scrollbar-width: thin;
+}
+
+.feedback-overall {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--card-raised);
+}
+
+.feedback-overall-aos {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  list-style: none;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.feedback-overall-aos li {
+  display: flex;
+  gap: 10px;
+}
+
+.feedback-overall-ao {
+  min-width: 40px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.feedback-overall-ao-marks {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.feedback-overall-note {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.feedback-overall-summary {
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.feedback-overall-adjust {
+  align-self: flex-start;
+  padding: 5px 12px;
+  border: 1px solid var(--border-hover);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-decoration: none;
+  transition: border-color 0.15s;
+}
+
+.feedback-overall-adjust:hover {
+  border-color: var(--accent);
+}
+
+.feedback-steps .annotated-section-label {
+  margin: 8px 0 10px;
+}
+
+.feedback-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  list-style: none;
+}
+
+.feedback-step {
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--quote, var(--border));
+  border-radius: 14px;
+  background: var(--card-raised);
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.feedback-step:hover {
+  border-color: var(--border-hover);
+  border-left-color: var(--quote, var(--border-hover));
+}
+
+.feedback-step.is-shown {
+  border-color: var(--quote, var(--accent-2));
+  background: var(--quote-wash, var(--accent-soft));
+}
+
+.feedback-step-number {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  font-size: 0.68rem;
+  cursor: pointer;
+}
+
+/* Two sections split by a rule: what works (tick), then how to improve
+   (orange line). The page's key uses the same two marks. */
+.feedback-step-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.feedback-step-line + .feedback-step-line {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+/* Centre each mark on the first line of its text (a 1.32rem line box). */
+.feedback-step-line .feedback-mark--works {
+  margin-top: 0.22rem;
+}
+
+.feedback-step-line .feedback-mark--improve {
+  margin-top: 0.6rem;
+}
+
+.feedback-mark {
+  flex-shrink: 0;
+  width: 14px;
+}
+
+.feedback-mark--works {
+  height: 14px;
+  color: var(--success);
+}
+
+.feedback-mark--improve {
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent-2);
+}
+
+.feedback-legend {
+  display: flex;
+  gap: 14px;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.03);
+  list-style: none;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.feedback-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.feedback-step-missing {
+  margin: 8px 0 0 22px;
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--warning);
+}
+
+.feedback-step-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 12px 0 0 22px;
+}
+
+.feedback-step-action {
+  padding: 4px 10px;
+  border: 1px solid var(--border-hover);
+  border-radius: 7px;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.feedback-step-action--use {
+  border-color: rgba(255, 138, 77, 0.5);
+  color: var(--accent-2);
+}
+
+.feedback-step-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.feedback-footnote {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0 4px;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+
+.feedback-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.feedback-back:focus-visible,
+.feedback-row-toggle:focus-visible,
+.feedback-marker:focus-visible,
+.feedback-step-number:focus-visible,
+.feedback-overall-adjust:focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .feedback-row,
+  .feedback-row-chevron,
+  .feedback-highlight,
+  .feedback-marker,
+  .feedback-step {
+    transition: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .feedback-topbar {
+    grid-template-columns: auto 1fr;
+  }
+
+  .feedback-title {
+    align-items: flex-start;
+    text-align: left;
+  }
+
+  .feedback-topbar-end {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+
+  .feedback-row-toggle {
+    grid-template-columns: minmax(0, 1fr) auto 18px;
+    grid-template-areas:
+      "who score chevron"
+      "why why why"
+      "levels levels levels";
+    row-gap: 10px;
+  }
+
+  .feedback-row-who { grid-area: who; }
+  .feedback-row-score { grid-area: score; }
+  .feedback-row-chevron { grid-area: chevron; }
+
+  .feedback-row-why {
+    grid-area: why;
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .feedback-row-why:empty {
+    display: none;
+  }
+
+  .feedback-row-blind {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .feedback-row-blind .review-entry-btn {
+    grid-column: auto;
+  }
+
+  .feedback-row-levels {
+    grid-area: levels;
+    justify-content: flex-start;
+  }
+
+  .feedback-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .feedback-panel {
+    position: static;
+    order: -1;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .feedback-essay {
+    padding: 0;
+  }
+}
+

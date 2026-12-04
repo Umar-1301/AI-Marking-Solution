@@ -1,12 +1,15 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { useParams, useNavigate, Link, Navigate } from 'react-router-dom'
-import { getLesson, getLessonScheme, getStudents, getMarkingResults } from '../services/api'
-import ResultCard from '../components/ResultCard'
-import AnnotatedEssay from '../components/AnnotatedEssay'
-import AggregationEvidenceEssay from '../components/AggregationEvidenceEssay'
+import { getLesson, getStudents, getMarkingResults } from '../services/api'
+import FeedbackRow from '../components/FeedbackRow'
+import FeedbackOverall from '../components/FeedbackOverall'
+import FeedbackScript from '../components/FeedbackScript'
+import { ImproveMark, WorksMark } from '../components/FeedbackMarks'
 import WrongQuestionWarning from '../components/WrongQuestionWarning'
 import { feedbackResult } from '../utils/feedbackResult'
+import { whyThisLevel } from '../utils/levelSummary'
 import { couldBeText } from '../utils/reviewText'
+import { scoreView } from '../utils/scoreView'
 import { reviewPath } from '../utils/sessionRoutes'
 
 function StudentFeedback({ fromSessions = false }) {
@@ -25,8 +28,7 @@ function StudentFeedback({ fromSessions = false }) {
   const [resultsLoading, setResultsLoading] = useState(true)
   const [resultsError,   setResultsError]   = useState(null)
   const [notFound,       setNotFound]       = useState(false)
-  const [schemeData,     setSchemeData]     = useState(null)
-  const [essayExpanded, setEssayExpanded] = useState({})
+  const [openIds, setOpenIds] = useState({})
 
   // Same direct-visit/refresh pattern as StudentMarking: re-derive everything
   // from lessonId alone rather than trusting router state.
@@ -40,13 +42,6 @@ function StudentFeedback({ fromSessions = false }) {
       })
       .then(setStudents)
       .catch(() => setNotFound(true))
-
-    // Keep the selected question's scheme and compact descriptorThreads map
-    // together; the card still only uses the scheme until evidence placement
-    // is designed.
-    getLessonScheme(lessonId)
-      .then(setSchemeData)
-      .catch(() => setSchemeData(null))
 
     // /results only ever returns rows that have actually been marked — this
     // page shows exactly that set, nothing invented for unmarked students.
@@ -64,6 +59,18 @@ function StudentFeedback({ fromSessions = false }) {
       .finally(() => setResultsLoading(false))
   }, [lessonId])
 
+  // Every marked script, plus blind checks whose feedback is held back, in
+  // class-list order so the marks can be skimmed down the page.
+  const scripts = useMemo(() => {
+    const classOrder = new Map(students.map((student, index) => [student.id, index]))
+    const rank = script => classOrder.get(script.studentId) ?? Number.MAX_SAFE_INTEGER
+    const markedIds = new Set(results.map(row => row.studentId))
+    return [
+      ...results.map(row => ({ studentId: row.studentId, row })),
+      ...blindPendingIds.filter(id => !markedIds.has(id)).map(id => ({ studentId: id, row: null })),
+    ].sort((left, right) => rank(left) - rank(right))
+  }, [students, results, blindPendingIds])
+
   if (!lessonId || notFound) return <Navigate to={missingLessonPath} replace />
 
   const nameFor = (studentId) =>
@@ -75,43 +82,60 @@ function StudentFeedback({ fromSessions = false }) {
   const needsCheck = (studentId) => reviewAvailable && Boolean(checks?.byStudent?.[studentId])
   const checkCount = reviewAvailable ? checks?.count ?? 0 : 0
 
-  const needsCheckTag = (studentId) => needsCheck(studentId)
-    ? <Link className="needs-check-tag" to={reviewPath(lessonId, fromSessions, studentId)}>Needs your check</Link>
-    : null
+  // The key explains the marks on next-step cards, so it only shows when at
+  // least one script has them.
+  const hasQuoteFeedback = results.some(row => feedbackResult(row).quoteFeedback.length > 0)
 
-  const toggleEssayExpanded = (studentId) =>
-    setEssayExpanded(prev => ({ ...prev, [studentId]: !prev[studentId] }))
+  const toggle = (studentId) => setOpenIds(prev => ({ ...prev, [studentId]: !prev[studentId] }))
+
+  const tagsFor = (studentId, view, finalUnavailable) => [
+    wrongQuestionNote(studentId) !== undefined && { label: 'Different question?', tone: 'wrong' },
+    view?.checkedByTeacher
+      ? { label: 'Checked by you', tone: 'checked' }
+      : needsCheck(studentId) && { label: 'Needs your check', tone: 'check' },
+    finalUnavailable && { label: 'Earlier mark', tone: 'muted' },
+  ].filter(Boolean)
 
   return (
-    <div className="page">
-      <div className="marking-header">
-        <button className="back-btn" onClick={() => navigate(backPath)}>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <div className="page feedback-page">
+      <div className="feedback-topbar">
+        <button className="feedback-back" onClick={() => navigate(backPath)} aria-label="Back">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <polyline points="15 18 9 12 15 6" />
           </svg>
-          Back
+          {lesson?.class_name ?? '…'}
         </button>
 
-        <div className="marking-header-centre">
-          <h2 className="marking-class-name">{lesson?.class_name ?? '…'} — Feedback</h2>
+        <div className="feedback-title">
+          <h2 className="feedback-heading">Feedback</h2>
+          {scripts.length > 0 && (
+            <p className="feedback-count">{scripts.length} {scripts.length === 1 ? 'script' : 'scripts'}</p>
+          )}
         </div>
 
-        {reviewAvailable && (
-          <Link className="review-entry-btn" to={reviewPath(lessonId, fromSessions)}>Review marks</Link>
-        )}
+        <div className="feedback-topbar-end">
+          {hasQuoteFeedback && (
+            <ul className="feedback-legend" aria-label="Key">
+              <li><WorksMark />What works</li>
+              <li><ImproveMark />How to improve</li>
+            </ul>
+          )}
+          {reviewAvailable && checkCount === 0 && (
+            <Link className="review-entry-btn" to={reviewPath(lessonId, fromSessions)}>Review marks</Link>
+          )}
+        </div>
       </div>
 
-      <div className="student-feedback-list">
-        {resultsError ? (
-          <p className="ms-ocr-error">{resultsError}</p>
-        ) : resultsLoading ? (
-          <p className="ms-ocr-loading">Loading results…</p>
-        ) : results.length === 0 && blindPendingIds.length === 0 ? (
-          <p className="student-marking-empty">No marked work yet.</p>
-        ) : (
-          <>
+      {resultsError ? (
+        <p className="ms-ocr-error">{resultsError}</p>
+      ) : resultsLoading ? (
+        <p className="ms-ocr-loading">Loading results…</p>
+      ) : scripts.length === 0 ? (
+        <p className="student-marking-empty">No marked work yet.</p>
+      ) : (
+        <>
           {checkCount > 0 && (
-            <div className="needs-check-banner" role="status">
+            <div className="needs-check-banner feedback-banner" role="status">
               <p>
                 <strong>{checkCount} {checkCount === 1 ? 'essay needs' : 'essays need'} your check</strong>
                 <span>Borderline marks, blind checks and essays that may answer a different question.</span>
@@ -119,74 +143,75 @@ function StudentFeedback({ fromSessions = false }) {
               <Link className="review-entry-btn" to={reviewPath(lessonId, fromSessions)}>Review marks</Link>
             </div>
           )}
-          {/* Blind checks: their feedback is held back until the teacher has
-              chosen a level, so the AI's mark can't sway them. */}
-          {blindPendingIds.map(studentId => (
-            <div key={`blind-${studentId}`} className="result-card review-blind-feedback">
-              <span className="result-student-name">{nameFor(studentId)}</span>
-              {wrongQuestionNote(studentId) !== undefined && <WrongQuestionWarning reason={wrongQuestionNote(studentId)} />}
-              <p className="feedback-notice">
-                <Link to={reviewPath(lessonId, fromSessions, studentId)}>Review this essay to see its feedback</Link>
-              </p>
-            </div>
-          ))}
-          {results.map(r => {
-            const isEssayExpanded = essayExpanded[r.studentId]
-            const { result, evidenceResult, studentText, finalUnavailable } = feedbackResult(r)
-            const evidenceCount = evidenceResult?.evidence?.length ?? 0
 
-            return (
-              <div key={r.studentId} className="student-feedback-row">
-                {wrongQuestionNote(r.studentId) !== undefined && <WrongQuestionWarning reason={wrongQuestionNote(r.studentId)} />}
-                {finalUnavailable && (
-                  <p role="status" className="feedback-notice">
-                    Final marking is unavailable for this result. Showing the earlier mark and feedback.
-                  </p>
-                )}
-                <ResultCard
-                  studentName={nameFor(r.studentId)}
-                  result={result}
-                  scheme={schemeData?.scheme}
-                  badge={needsCheckTag(r.studentId)}
-                  checked={checked[r.studentId] ?? null}
-                  couldBe={reviewAvailable
-                    ? couldBeText(result.engine?.level, result.engine?.borderline ? result.engine?.borderlineLevels : null)
-                    : null}
-                />
-                {studentText && (
-                  <>
-                    <button
-                      className="essay-toggle-btn"
-                      onClick={() => toggleEssayExpanded(r.studentId)}
-                      aria-expanded={isEssayExpanded}
-                    >
-                      {isEssayExpanded
-                        ? 'Hide annotated essay'
-                        : evidenceCount > 0
-                          ? `Annotated essay · ${evidenceCount} evidence point${evidenceCount === 1 ? '' : 's'}`
-                          : 'Annotated essay'}
-                    </button>
-                    {isEssayExpanded && (
-                      evidenceCount > 0 ? (
-                        <AggregationEvidenceEssay
-                          text={studentText}
-                          aggregationResult={evidenceResult}
-                        />
-                      ) : (
-                        <AnnotatedEssay
-                          text={studentText}
-                          annotations={[]}
-                        />
-                      )
-                    )}
-                  </>
-                )}
-              </div>
-            )
-          })}
-          </>
-        )}
-      </div>
+          <div className="feedback-list">
+            {scripts.map(({ studentId, row }) => {
+              if (!row) {
+                // Blind checks: their feedback is held back until the teacher
+                // has chosen a level, so the AI's mark can't sway them.
+                return (
+                  <article key={`blind-${studentId}`} className="feedback-row feedback-row--blind">
+                    <div className="feedback-row-blind">
+                      <span className="feedback-row-who">
+                        <span className="feedback-row-name">{nameFor(studentId)}</span>
+                        <span className="feedback-row-tags">
+                          <span className="feedback-tag feedback-tag--check">Blind check</span>
+                          {wrongQuestionNote(studentId) !== undefined && (
+                            <span className="feedback-tag feedback-tag--wrong">Different question?</span>
+                          )}
+                        </span>
+                      </span>
+                      <Link className="review-entry-btn" to={reviewPath(lessonId, fromSessions, studentId)}>
+                        Review this essay to see its feedback
+                      </Link>
+                    </div>
+                  </article>
+                )
+              }
+
+              const { result, evidenceResult, quoteFeedback, threadComments, levelSummary, studentText, finalUnavailable } = feedbackResult(row)
+              const view = scoreView(result, checked[studentId] ?? null)
+              const couldBe = reviewAvailable
+                ? couldBeText(result.engine?.level, result.engine?.borderline ? result.engine?.borderlineLevels : null)
+                : null
+
+              return (
+                <FeedbackRow
+                  key={studentId}
+                  name={nameFor(studentId)}
+                  why={whyThisLevel({ result, view, levelSummary, threadComments })}
+                  view={view}
+                  couldBe={couldBe}
+                  tags={tagsFor(studentId, view, finalUnavailable)}
+                  open={Boolean(openIds[studentId])}
+                  onToggle={() => toggle(studentId)}
+                >
+                  {wrongQuestionNote(studentId) !== undefined && (
+                    <WrongQuestionWarning reason={wrongQuestionNote(studentId)} />
+                  )}
+                  {finalUnavailable && (
+                    <p role="status" className="feedback-notice feedback-row-notice">
+                      Final marking is unavailable for this result. Showing the earlier mark and feedback.
+                    </p>
+                  )}
+                  <FeedbackScript
+                    text={studentText}
+                    evidenceResult={evidenceResult}
+                    quoteFeedback={quoteFeedback}
+                    overview={
+                      <FeedbackOverall
+                        result={result}
+                        view={view}
+                        adjustTo={reviewAvailable ? reviewPath(lessonId, fromSessions, studentId) : null}
+                      />
+                    }
+                  />
+                </FeedbackRow>
+              )
+            })}
+          </div>
+        </>
+      )}
     </div>
   )
 }

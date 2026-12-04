@@ -1,11 +1,11 @@
 export function feedbackResult(row) {
   const final = row.finalResult?.status === 'complete' ? row.finalResult.result : null
-  const evidenceResult = final ?? (
-    row.aggregation?.status === 'complete' ? row.aggregation.result : null
-  )
   return {
     result: final ?? row.result,
-    evidenceResult,
+    evidenceResult: final,
+    quoteFeedback: final ? row.finalResult.quoteFeedback ?? [] : [],
+    threadComments: final ? row.finalResult.threadComments ?? [] : [],
+    levelSummary: final ? row.finalResult.levelSummary ?? '' : '',
     studentText: row.result.studentOcrText ?? '',
     finalUnavailable: Boolean(row.finalResult && !final),
   }
