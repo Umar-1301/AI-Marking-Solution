@@ -54,6 +54,7 @@ from specialists.orchestrate import (
     mark_ao_with_specialists,
 )
 from specialists.feedback import generate_quote_feedback
+from specialists.relevance import off_task_final_result
 from specialists.resolve import resolve_specialist_final_result
 from validation.mark_int_validation import validate_mark_totals
 from transformations.segment_transormation import transform_segment_mark_scheme
@@ -463,10 +464,10 @@ def _time_left(deadline: float) -> float:
 
 def _mark_student_text(raw_text, scheme_text, thread_extraction, question_text, deadline):
     """The one marking path for both the single-file and the batch endpoints:
-    holistic marking, then either the specialist engine (single-AO,
-    level-based questions) or aggregation + final marking. Every OpenAI call
-    is bounded by the worker's deadline -- the specialist calls through
-    marking_deadline(), the rest through time_left()."""
+    holistic marking, then the specialist engine (single-AO, level-based
+    questions), a holistic off-task result, or aggregation + final marking.
+    Every OpenAI call is bounded by the worker's deadline -- the specialist
+    calls through marking_deadline(), the rest through time_left()."""
     try:
         with marking_deadline(deadline):
             return _mark_student_text_within_deadline(
@@ -565,25 +566,33 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
             }
             scheme = _json.loads(scheme_text)
             selected_question = question_text or scheme.get("description", "")
-            cost_tracker.set_stage("specialists")
-            # Every specialist call inside is bounded by the deadline set in
-            # _mark_student_text (llm_service.marking_deadline).
-            specialist_result = mark_ao_with_specialists(
-                question=selected_question,
-                essay_text=raw_text,
-                ao=ao,
-                engine=specialist_engine,
-                holistic_level=_holistic_level(raw),
-                examples=get_examples_by_band(scheme_key, exclude_texts=(raw_text,)),
+            final_result = off_task_final_result(
+                raw, ao_key, ao, student_text, question_text
             )
-            final_result = resolve_specialist_final_result(specialist_result, ao["threads"])
+            if final_result is not None:
+                print(f"[RELEVANCE] off-task: holistic mark {raw['score']} "
+                      f"-> final mark {final_result['result']['score']}; specialists skipped", flush=True)
+            else:
+                cost_tracker.set_stage("specialists")
+                # Every specialist call inside is bounded by the deadline set in
+                # _mark_student_text (llm_service.marking_deadline).
+                specialist_result = mark_ao_with_specialists(
+                    question=selected_question,
+                    essay_text=raw_text,
+                    ao=ao,
+                    engine=specialist_engine,
+                    holistic_level=_holistic_level(raw),
+                    examples=get_examples_by_band(scheme_key, exclude_texts=(raw_text,)),
+                )
+                final_result = resolve_specialist_final_result(specialist_result, ao["threads"])
         except (ValueError, TypeError, KeyError, _json.JSONDecodeError) as e:
             final_result = {"status": "skipped", "reason": str(e)}
             print("[FINAL MARKING] Skipped (specialists): required inputs unavailable", flush=True)
         except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError) as e:
             final_result = {"status": "failed", "reason": str(e)}
             print("[FINAL MARKING] Failed (specialists): result could not be verified", flush=True)
-        if final_result["status"] == "complete":
+        if (final_result["status"] == "complete"
+                and final_result.get("marking_route") != "holistic_off_task"):
             # The mark and evidence are fixed before this optional call. Leave
             # enough of the worker deadline to return and store them even if
             # feedback times out or its response fails validation.
@@ -701,9 +710,12 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
         "actionable_steps":         raw.get("actionable_steps", []),
         "rubric_breakdown":         raw.get("rubric_breakdown", []),
         "student_ocr_text":         student_text,
-        "teacher_review_required":  raw.get("teacher_review_required", False),
+        "teacher_review_required":  (raw.get("teacher_review_required", False)
+                                     or raw.get("answer_relevance") == "off_task"),
         "question_mismatch":        raw.get("question_mismatch", False),
         "question_mismatch_reason": raw.get("question_mismatch_reason", None),
+        "answer_relevance":         raw.get("answer_relevance", "on_task"),
+        "answer_relevance_reason":  raw.get("answer_relevance_reason", ""),
         "annotations":              raw.get("annotations", []),
         "aggregation":              aggregation,
         "final_result":             final_result,

@@ -289,6 +289,29 @@ Before reading the student response, carefully read the mark scheme provided.
 The mark scheme is your authority. Do not apply assumptions about what AOs
 should reward — apply only what the mark scheme says.
 
+STUDENT ANSWER RELEVANCE (different from the question/mark-scheme check below):
+Compare what the STUDENT actually discusses with the question's central task.
+Return only `on_task` or `off_task`. Return `on_task` when at least one
+substantive point connects a detail from the text to the question's actual
+focus, even if the answer is short, weak, unfinished or contains other points
+that drift away. Return `off_task` when the developed analysis answers a
+different question and no substantive point addresses the central focus.
+A passing mention of a word from the question does not count as such a point.
+For example, if the question asks about fear and helplessness, an introduction
+that says "helplessness" followed only by analysis of why a man is wise or
+kind is off-task. Judge what the student explains, not vocabulary it echoes.
+Do not mistake a weak but relevant explanation for an off-task answer. If the
+question wording is missing or too vague to compare, return `on_task` rather
+than guessing.
+For `off_task`, explain briefly what the student discusses instead of the
+question's focus. On a single-AO level-based question, award Level 0 if there
+is no assessable attempt; otherwise award no higher than Level 1, choosing a
+precise mark within its range from the quality of the attempted skills. For
+other schemes, apply their own no-credit and lowest-band rules. Evidence
+quotations must still come from the student's response. Make actionable steps
+explain how to address the actual question, using specific details where
+possible.
+
 CORE MARKING RULES:
 - Award marks based ONLY on what is evidenced in the student response
 - Most students do NOT achieve the top band — be appropriately critical
@@ -490,6 +513,8 @@ Return your response as a JSON object with exactly this structure:
     ],
     "teacher_review_required": <true if you are less than 80% confident, else false>,
     "question_mismatch": <true if the provided question clearly does not match the mark scheme, else false>,
-    "question_mismatch_reason": <one sentence explaining the mismatch, or null if no mismatch>
+    "question_mismatch_reason": <one sentence explaining the mismatch, or null if no mismatch>,
+    "answer_relevance": <"on_task" or "off_task" for the student's answer to the question>,
+    "answer_relevance_reason": <one short sentence explaining what the answer addresses or misses; empty for on_task>
 }}
 """
