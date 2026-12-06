@@ -88,8 +88,9 @@ function StudentFeedback({ fromSessions = false }) {
 
   const toggle = (studentId) => setOpenIds(prev => ({ ...prev, [studentId]: !prev[studentId] }))
 
-  const tagsFor = (studentId, view, finalUnavailable) => [
+  const tagsFor = (studentId, view, finalUnavailable, offTask) => [
     wrongQuestionNote(studentId) !== undefined && { label: 'Different question?', tone: 'wrong' },
+    offTask && { label: 'Off task', tone: 'wrong' },
     view?.checkedByTeacher
       ? { label: 'Checked by you', tone: 'checked' }
       : needsCheck(studentId) && { label: 'Needs your check', tone: 'check' },
@@ -182,7 +183,8 @@ function StudentFeedback({ fromSessions = false }) {
                   why={whyThisLevel({ result, view, levelSummary, threadComments })}
                   view={view}
                   couldBe={couldBe}
-                  tags={tagsFor(studentId, view, finalUnavailable)}
+                  tags={tagsFor(studentId, view, finalUnavailable,
+                    row.finalResult?.markingRoute === 'holistic_off_task')}
                   open={Boolean(openIds[studentId])}
                   onToggle={() => toggle(studentId)}
                 >
@@ -202,6 +204,10 @@ function StudentFeedback({ fromSessions = false }) {
                       <FeedbackOverall
                         result={result}
                         view={view}
+                        offTaskFeedback={row.finalResult?.markingRoute === 'holistic_off_task' ? {
+                          reason: row.result.answerRelevanceReason || levelSummary,
+                          nextStep: row.result.actionableSteps?.[0] ?? '',
+                        } : null}
                         adjustTo={reviewAvailable ? reviewPath(lessonId, fromSessions, studentId) : null}
                       />
                     }

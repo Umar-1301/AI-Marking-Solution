@@ -65,6 +65,9 @@ export function teacherFacingResult(result) {
         ...rest,
         ...(typeof result.summary === 'string' && { summary: teacherText(result.summary) }),
         ...(typeof result.feedback === 'string' && { feedback: teacherText(result.feedback) }),
+        ...(typeof result.answerRelevanceReason === 'string' && {
+            answerRelevanceReason: teacherText(result.answerRelevanceReason),
+        }),
         ...(Array.isArray(result.actionableSteps) && { actionableSteps: cleanList(result.actionableSteps) }),
         breakdown: cleanBreakdown(result.breakdown),
         evidence: cleanEvidence(result.evidence),

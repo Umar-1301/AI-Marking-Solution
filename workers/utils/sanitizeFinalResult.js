@@ -205,7 +205,11 @@ export function sanitizeFinalResult(value) {
             summary: text(item.summary),
         })
     }
-    if (result.score > 0 && evidence.length === 0) return invalid
+    const holisticOffTask = value.marking_route === 'holistic_off_task'
+        && result.teacher_review_required === true
+        && breakdown.length === 1
+        && /^(?:(?:Level|Band)\s*)?[01]$/i.test(breakdown[0].awardedBand)
+    if (result.score > 0 && evidence.length === 0 && !holisticOffTask) return invalid
 
     // This is display-only text. Invalid or missing feedback never changes
     // the validated mark or the original evidence mapping above.
@@ -262,6 +266,7 @@ export function sanitizeFinalResult(value) {
 
     return {
         status: 'complete',
+        ...(holisticOffTask ? { markingRoute: 'holistic_off_task' } : {}),
         ...(quoteFeedback.length > 0 ? { quoteFeedback } : {}),
         ...(threadComments.length > 0 ? { threadComments } : {}),
         ...(text(value.level_summary).length > 0 && text(value.level_summary).length <= 140

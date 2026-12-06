@@ -81,7 +81,11 @@ export function sanitizeAIResult(raw) {
             })
         : []
 
+    const answerRelevance = ['on_task', 'off_task'].includes(raw.answer_relevance)
+        ? raw.answer_relevance : 'on_task'
+    const answerRelevanceReason = safeText(raw.answer_relevance_reason ?? '', { maxLength: 500 })
     const teacherReviewRequired = raw.teacher_review_required === true
+        || answerRelevance !== 'on_task'
     const questionMismatch = raw.question_mismatch === true
     const questionMismatchReason = safeText(raw.question_mismatch_reason ?? '', { maxLength: 500 })
     const studentOcrText = safeText(raw.student_ocr_text ?? '', { maxLength: 20000 })
@@ -145,6 +149,8 @@ export function sanitizeAIResult(raw) {
         teacherReviewRequired,
         questionMismatch,
         questionMismatchReason,
+        answerRelevance,
+        answerRelevanceReason,
         studentOcrText,
         ...(aggregation ? { aggregation } : {}),
         ...(finalResult ? { finalResult } : {}),

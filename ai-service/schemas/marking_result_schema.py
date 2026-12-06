@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict
 
 
@@ -38,3 +40,5 @@ class MarkingResult(StrictBaseModel):
     teacher_review_required: bool
     question_mismatch: bool
     question_mismatch_reason: str | None
+    answer_relevance: Literal["on_task", "off_task"]
+    answer_relevance_reason: str

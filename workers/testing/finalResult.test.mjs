@@ -66,6 +66,41 @@ test('supplemental feedback merges overlapping quote spans without changing save
     assert.equal(cards[0].explanation, raw.quote_feedback[0].explanation)
 })
 
+test('off-task holistic result keeps its mark and verified quote feedback', () => {
+    const raw = final()
+    raw.marking_route = 'holistic_off_task'
+    raw.level_summary = 'The response discusses kindness rather than fear and helplessness.'
+    raw.result.score = 3
+    raw.result.original_score = 3
+    raw.result.max_score = 15
+    raw.result.original_max_score = 15
+    raw.result.teacher_review_required = true
+    raw.result.breakdown = [{ section: 'AO4', awarded_band: 'Level 1', marks: 3,
+        max_marks: 15, summary: raw.level_summary }]
+    raw.result.evidence = [{ evidence_id: 'off-task-1', descriptor_ids: ['ao4-1a'],
+        quote: 'The word "careful" suggests that the man is kind.',
+        summary: 'The student interprets a word.', explanation: 'The student interprets a word.' }]
+    raw.quote_feedback = [{ evidence_ids: ['off-task-1'], quote: raw.result.evidence[0].quote,
+        summary: 'You interpret a word from the text.',
+        explanation: 'Link the word choice to fear or helplessness.' }]
+
+    const clean = sanitizeAIResult({ score: 3, maxScore: 15, answer_relevance: 'off_task',
+        student_ocr_text: raw.result.evidence[0].quote, final_result: raw })
+    assert.equal(clean.answerRelevance, 'off_task')
+    assert.equal(clean.teacherReviewRequired, true)
+    assert.equal(clean.finalResult.markingRoute, 'holistic_off_task')
+    assert.equal(clean.finalResult.result.score, 3)
+    assert.equal(clean.finalResult.quoteFeedback[0].evidenceIds[0], 'off-task-1')
+    assert.equal(feedbackResult({ result: clean, finalResult: clean.finalResult }).quoteFeedback.length, 1)
+
+    raw.result.evidence = []
+    raw.quote_feedback = []
+    const withoutQuotes = sanitizeAIResult({ score: 3, maxScore: 15, final_result: raw }).finalResult
+    assert.equal(withoutQuotes.status, 'complete')
+    assert.equal(withoutQuotes.result.score, 3)
+    assert.equal(withoutQuotes.quoteFeedback, undefined)
+})
+
 test('a combined feedback quote cannot add text outside the original evidence spans', () => {
     const raw = final()
     raw.result.evidence[0].quote = 'The storm hides the path.'
