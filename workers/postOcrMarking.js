@@ -7,6 +7,7 @@ import { resolveScheme, resolveThreadExtraction } from './utils/markingContext.j
 import { logInfo } from './logging/workerLogger.js'
 import {
     MARKING_MODEL_CONCURRENCY,
+    MODEL_MARKING_CAPACITY_WAIT_MS,
     MODEL_MARKING_RECEIVER_CONCURRENCY,
     MODEL_MARKING_HEARTBEAT_MS,
     MODEL_MARKING_LOCK_RENEWAL_MS,
@@ -63,7 +64,7 @@ async function runAttempt(job, attemptId, deadlineAt) {
     const controller = new AbortController()
     const remaining = Math.max(0, new Date(deadlineAt).getTime() - Date.now())
     const deadlineTimer = setTimeout(() => {
-        controller.abort(new Error('Model marking exceeded five minutes'))
+        controller.abort(new Error('Model marking exceeded fifteen minutes'))
     }, Math.min(remaining, MODEL_MARKING_TIMEOUT_MS))
 
     let stopped = false
@@ -103,6 +104,7 @@ async function runAttempt(job, attemptId, deadlineAt) {
                 resolveScheme(schemeRow),
                 resolveThreadExtraction(schemeRow),
                 { questionText: schemeRow.confirmed_question_text ?? '',
+                    fullSchemeOcrText: schemeRow.ocr_text ?? '',
                     signal: controller.signal, deadlineAt }
             )
         } catch (err) {
@@ -153,7 +155,7 @@ async function handleMessage(receiver, message) {
 
     trace(jobId, 'marking_queue', 'received', `delivery=${message.deliveryCount}`)
     const attemptId = randomUUID()
-    const capacityDeadline = Date.now() + MODEL_MARKING_TIMEOUT_MS
+    const capacityDeadline = Date.now() + MODEL_MARKING_CAPACITY_WAIT_MS
     let claim
     let capacityWaitLogged = false
     while (true) {

@@ -1,0 +1,100 @@
+// POST /lessons/:lessonId/class-feedback -- one cached, class-wide teaching
+// takeaway built on the server from the lesson's stored marks and feedback.
+//
+// The route never waits for the model. It answers at once with one of:
+//   waiting      marking or blind checks are still running
+//   insufficient fewer than two scripts have written feedback
+//   complete     the cached takeaway for the current marks, with its summary
+//   preparing    a generation for the current marks is running; ask again
+//   failed       the generation for the current marks failed
+// A generation starts only when this request wins lessonDb.claimClassFeedback
+// (one conditional UPDATE, so two tabs or two backend replicas never both
+// call the model). It then runs in the background (runClassFeedback) and
+// saves the takeaway, or records the failure, for those marks. A failure is
+// not retried by checks, only by the panel's Try again ({ retry: true }).
+//
+// The browser sends only the lesson id and that flag, in a JSON body, as the
+// pick and retry routes require. Database and AI access are passed in so the
+// handler can be tested without SQL or the AI service
+// (backend/testing/classFeedback.test.mjs).
+import { inputSecurity } from '../middleware/inputSecurity.js'
+import {
+    classFeedbackHash, classFeedbackSource, classFeedbackText, requestClassFeedback, runClassFeedback,
+} from '../services/classFeedback.js'
+
+// {} or { retry: true }; nothing else.
+function validBody(body) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return false
+    const keys = Object.keys(body)
+    return keys.every(key => key === 'retry') && (!('retry' in body) || typeof body.retry === 'boolean')
+}
+
+// The takeaway in `state` if it was written for these marks and something
+// usable is left once cleaned (cleaned on the way out too, so text cached
+// before cleaning existed never reaches the page as it was stored).
+function cachedFor(state, hash) {
+    return state?.class_feedback_hash === hash ? classFeedbackText(state.class_feedback_text) : ''
+}
+
+export function makeClassFeedbackRoute({ lessonDb, markingDb, blindPending = async () => [],
+                                        generate = requestClassFeedback }) {
+    return async (req, res, next) => {
+        try {
+            const lessonId = Number(req.params.lessonId)
+            if (!Number.isSafeInteger(lessonId) || lessonId <= 0) {
+                return res.status(400).json({ error: 'Invalid lesson' })
+            }
+            // A JSON body, as every other write route needs: express.json()
+            // parses only application/json, which a cross-site form can't
+            // send without a CORS preflight.
+            if (!validBody(req.body)) return res.status(400).json({ error: 'Invalid request' })
+            const teacherId = req.user.id
+            const lesson = await lessonDb.findLesson(lessonId, teacherId)
+            if (!lesson) return res.status(404).json({ error: 'Lesson not found' })
+            if (lesson.active_count > 0 || lesson.session_status === 'processing'
+                || lesson.session_status === 'upload_needed') {
+                return res.json({ status: 'waiting' })
+            }
+
+            const [ocrRow, rows, blindIds] = await Promise.all([
+                lessonDb.getOcrText(lessonId, teacherId),
+                markingDb.getResults(lessonId, teacherId),
+                blindPending(lessonId, teacherId),
+            ])
+            if (blindIds.length > 0) return res.json({ status: 'waiting' })
+            const source = classFeedbackSource(ocrRow, rows)
+            if (!source || source.scripts.length < 2) return res.json({ status: 'insufficient' })
+            const hash = classFeedbackHash(source)
+            const complete = summary => res.json({ status: 'complete', summary,
+                                                   analyzedCount: source.scripts.length })
+
+            const cached = cachedFor(await lessonDb.getClassFeedback(lessonId, teacherId), hash)
+            if (cached) return complete(cached)
+
+            if (await lessonDb.claimClassFeedback(lessonId, teacherId, hash, req.body.retry === true)) {
+                // Not awaited: runClassFeedback never rejects, and the
+                // outcome is read back from the lesson by later checks.
+                runClassFeedback({ lessonDb, generate }, lessonId, teacherId, hash, source)
+                return res.json({ status: 'preparing' })
+            }
+
+            // Not ours to start: read where it stands now.
+            const state = await lessonDb.getClassFeedback(lessonId, teacherId)
+            const ready = cachedFor(state, hash)
+            if (ready) return complete(ready)
+            if (state?.class_feedback_status === 'generating' && state.class_feedback_pending_hash === hash) {
+                return res.json({ status: 'preparing' })
+            }
+            // Failed for these marks, or cached text with nothing usable left.
+            res.json({ status: 'failed' })
+        } catch (err) {
+            next(err)
+        }
+    }
+}
+
+// The route as mounted: inputSecurity first, as the pick and retry routes
+// have it, then the handler.
+export function classFeedbackRoute(deps) {
+    return [inputSecurity, makeClassFeedbackRoute(deps)]
+}

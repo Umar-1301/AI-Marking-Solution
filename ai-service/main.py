@@ -3,6 +3,7 @@ import re
 import sys
 import json as _json
 import time
+from pydantic import ValidationError
 from hashlib import sha256
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ if _env_file.exists():
 
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 # Add parent directory to path so we can find llm_service and ocr_service
@@ -33,6 +35,7 @@ from llm_service import (
     generate_final_marking_response,
     generate_llm_response,
 )
+from class_feedback import generate_class_feedback
 from ocr_service import extract_text_from_file
 from scheme_extraction import describe_threads_by_question, extract_checked_scheme
 from student_ocr_service import (
@@ -42,20 +45,15 @@ from observability import cost_tracker
 from rag_service import (
     add_exemplar,
     delete_exemplar,
-    get_examples_by_band,
     get_similar,
     list_exemplars,
     scheme_fingerprint,
 )
 from security import ms_ocr_sanitisation
-from specialists.orchestrate import (
-    ENGINE_GENERAL,
-    general_engine_ao,
-    mark_ao_with_specialists,
-)
-from specialists.feedback import generate_quote_feedback
+from specialists.orchestrate import general_engine_ao
 from specialists.relevance import off_task_final_result
-from specialists.resolve import resolve_specialist_final_result
+from specialists.luna_pipeline import run_luna_pipeline
+from specialists.luna_result import resolve_luna_final_result
 from validation.mark_int_validation import validate_mark_totals
 from transformations.segment_transormation import transform_segment_mark_scheme
 from aggregation.next_band_threads import get_next_band_threads
@@ -81,6 +79,25 @@ async def lifespan(_: FastAPI):
     yield
 
 app = FastAPI(lifespan=lifespan)
+
+
+class ClassFeedbackInput(BaseModel):
+    question: str
+    scheme: str
+    scripts: list[dict]
+
+
+@app.post("/class-feedback")
+async def class_feedback(request: ClassFeedbackInput):
+    try:
+        summary = await run_in_threadpool(
+            generate_class_feedback, request.question, request.scheme, request.scripts
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Class feedback generation failed") from exc
+    return {"summary": summary}
 
 
 # ── POST /ocr ─────────────────────────────────────────────────────────────────
@@ -216,16 +233,6 @@ def _scheme_key(thread_extraction) -> str | None:
     except (TypeError, _json.JSONDecodeError):
         return None
 
-def _holistic_level(holistic_result) -> int | None:
-    """The holistic marker's awarded level number ("Level 3" -> 3), used only
-    to break ties between specialist threads. None if it can't be read."""
-    try:
-        band = holistic_result["rubric_breakdown"][0]["awarded_band"]
-    except (KeyError, IndexError, TypeError):
-        return None
-    match = re.search(r"\d+", band or "")
-    return int(match.group()) if match else None
-
 def _question_number_from_scheme(scheme_text: str):
     try:
         parsed = _json.loads(scheme_text)
@@ -287,6 +294,7 @@ def _student_deadline(header: str | None, maximum_seconds: float = 300.0) -> flo
 async def mark_with_scheme_text(
     student_work:      UploadFile = File(...),
     scheme_text:       str        = Form(...),
+    full_scheme_ocr_text: str     = Form(default=''),
     thread_extraction: str        = Form(default=''),
     # The question wording the teacher confirmed; '' for lessons created
     # before confirmation existed.
@@ -295,12 +303,12 @@ async def mark_with_scheme_text(
 ):
     # Blocking OCR and LLM calls run in FastAPI's thread pool. The deadline
     # travels from the worker and bounds each third-party request.
-    deadline = _student_deadline(x_student_marking_deadline)
+    deadline = _student_deadline(x_student_marking_deadline, 900.0)
 
     student_bytes = await student_work.read()
     return await run_in_threadpool(
         _process_student_marking, student_bytes, student_work.filename,
-        scheme_text, thread_extraction, question_text, deadline,
+        scheme_text, thread_extraction, question_text, deadline, full_scheme_ocr_text,
     )
 
 
@@ -421,18 +429,110 @@ async def student_ocr_pdf_batch(
 async def mark_with_ocr_text(
     student_ocr_text: str = Form(...),
     scheme_text: str = Form(...),
+    full_scheme_ocr_text: str = Form(default=''),
     thread_extraction: str = Form(default=''),
     question_text: str = Form(default=''),
     x_student_marking_deadline: str | None = Header(default=None),
 ):
     deadline = _student_deadline(x_student_marking_deadline, 900.0)
     return await run_in_threadpool(
-        _mark_ocr_text, student_ocr_text, scheme_text, thread_extraction, question_text, deadline
+        _mark_ocr_text, student_ocr_text, scheme_text, thread_extraction,
+        question_text, deadline, full_scheme_ocr_text
     )
 
 
+async def luna_batch_mark_experiment(
+    student_ocr_text: str = Form(...),
+    scheme_text: str = Form(...),
+    full_scheme_ocr_text: str = Form(...),
+    thread_extraction: str = Form(...),
+    question_text: str = Form(...),
+    x_student_marking_deadline: str | None = Header(default=None),
+):
+    """Local comparison path: holistic, then the shared Luna pipeline
+    (specialists/luna_pipeline.py), the same one live marking uses."""
+    deadline = _student_deadline(x_student_marking_deadline, 900.0)
+    return await run_in_threadpool(
+        _run_luna_batch_mark_experiment, student_ocr_text, scheme_text,
+        full_scheme_ocr_text, thread_extraction, question_text, deadline
+    )
+
+
+LUNA_BATCH_ROUTE = "/experimental/luna-batch-mark"
+LUNA_BATCH_ROUTE_FLAG = "LUNA_BATCH_ROUTE_ENABLED"
+
+
+def register_luna_batch_route(target: FastAPI, environ=os.environ) -> bool:
+    """Add the local batch's route (backend/scripts/run-luna-batch.mjs) only
+    when LUNA_BATCH_ROUTE_ENABLED=1, which is set in ai-service/local.env on a
+    developer's machine. local.env is never copied into the image, so the
+    route doesn't exist in Azure: nothing deployed calls it, and each request
+    runs a full holistic mark plus the Luna pipeline."""
+    if environ.get(LUNA_BATCH_ROUTE_FLAG) != "1":
+        return False
+    target.add_api_route(LUNA_BATCH_ROUTE, luna_batch_mark_experiment, methods=["POST"])
+    return True
+
+
+register_luna_batch_route(app)
+
+
+def _clean_scheme_ocr(text):
+    """The whole paper's OCR, cleaned again where the Luna prompts use it.
+    /ocr stored it cleaned, but it reaches this service as a form field, so it
+    gets the same delimiter stripping and sanitize() as every other prompt
+    input here, as the final marker's assembled input does."""
+    text, lookalikes = ms_ocr_sanitisation.strip_delimiter_like_patterns(text or "")
+    if lookalikes:
+        log_security_stripped(lookalikes)
+    return ms_ocr_sanitisation.sanitize(text)
+
+
+def _run_luna_batch_mark_experiment(student_text, scheme_text, full_scheme_ocr_text,
+                                    thread_extraction, question_text, deadline):
+    student_text, _ = ms_ocr_sanitisation.strip_delimiter_like_patterns(student_text)
+    question_text, _ = ms_ocr_sanitisation.strip_delimiter_like_patterns(question_text)
+    clean_student = ms_ocr_sanitisation.sanitize(student_text)
+    clean_question = ms_ocr_sanitisation.sanitize(question_text).strip()
+    wrapped_student, token = ms_ocr_sanitisation.wrap_for_prompt(clean_student)
+    cost_tracker.start()
+    with marking_deadline(deadline):
+        cost_tracker.set_stage("holistic")
+        holistic_raw = generate_llm_response(
+            question=clean_question, essay=wrapped_student, rubric=scheme_text,
+            expected_token=token, max_score=100,
+            exemplars=get_similar(
+                clean_student, _scheme_key(thread_extraction), n=3,
+                timeout_seconds=_time_left(deadline),
+            ) or None,
+            timeout_seconds=_time_left(deadline),
+        )
+        breakdown = holistic_raw.get("rubric_breakdown") or []
+        awarded_band = breakdown[0].get("awarded_band") if breakdown else None
+        if not awarded_band:
+            raise ValueError("Holistic marker returned no awarded band")
+        holistic = {
+            "score": holistic_raw.get("score"),
+            "maxScore": holistic_raw.get("maxScore"),
+            "breakdown": [{"awardedBand": awarded_band}],
+            "answerRelevance": holistic_raw.get("answer_relevance", "on_task"),
+            "answerRelevanceReason": holistic_raw.get("answer_relevance_reason", ""),
+        }
+        cost_tracker.set_stage("luna")
+        pipeline = run_luna_pipeline(
+            clean_question, clean_student, scheme_text, _clean_scheme_ocr(full_scheme_ocr_text),
+            thread_extraction, deadline,
+        )
+    return {
+        "student_ocr_text": clean_student,
+        "holistic": holistic,
+        "aggregation": pipeline["aggregation"],
+        "luna_range": pipeline["luna_range"],
+    }
+
+
 def _process_student_marking(student_bytes, filename, scheme_text, thread_extraction,
-                             question_text, deadline):
+                             question_text, deadline, full_scheme_ocr_text=''):
     # One essay's cost, from OCR to the final result; the batch path counts
     # its OCR per batch instead (_with_batch_ocr_cost).
     cost_tracker.start()
@@ -447,12 +547,17 @@ def _process_student_marking(student_bytes, filename, scheme_text, thread_extrac
     save_raw_student_ocr_response(structured_ocr, raw_ocr)
     raw_text       = structured_ocr.get("handwritten_work", "")
     log_student_ocr_done(len(raw_text))
-    return _mark_student_text(raw_text, scheme_text, thread_extraction, question_text, deadline)
+    return _mark_student_text(
+        raw_text, scheme_text, thread_extraction, question_text, deadline, full_scheme_ocr_text
+    )
 
 
-def _mark_ocr_text(raw_text, scheme_text, thread_extraction, question_text, deadline):
+def _mark_ocr_text(raw_text, scheme_text, thread_extraction, question_text,
+                   deadline, full_scheme_ocr_text=''):
     cost_tracker.start()
-    return _mark_student_text(raw_text, scheme_text, thread_extraction, question_text, deadline)
+    return _mark_student_text(
+        raw_text, scheme_text, thread_extraction, question_text, deadline, full_scheme_ocr_text
+    )
 
 
 def _time_left(deadline: float) -> float:
@@ -462,23 +567,25 @@ def _time_left(deadline: float) -> float:
     return remaining
 
 
-def _mark_student_text(raw_text, scheme_text, thread_extraction, question_text, deadline):
+def _mark_student_text(raw_text, scheme_text, thread_extraction, question_text,
+                       deadline, full_scheme_ocr_text=''):
     """The one marking path for both the single-file and the batch endpoints:
-    holistic marking, then the specialist engine (single-AO, level-based
+    holistic marking, then the Luna pipeline (single-AO, level-based
     questions), a holistic off-task result, or aggregation + final marking.
-    Every OpenAI call is bounded by the worker's deadline -- the specialist
+    Every OpenAI call is bounded by the worker's deadline -- the Luna
     calls through marking_deadline(), the rest through time_left()."""
     try:
         with marking_deadline(deadline):
             return _mark_student_text_within_deadline(
-                raw_text, scheme_text, thread_extraction, question_text, deadline
+                raw_text, scheme_text, thread_extraction, question_text,
+                deadline, full_scheme_ocr_text
             )
     except MarkingDeadlineExceeded as exc:
         raise HTTPException(status_code=504, detail="Student marking timed out") from exc
 
 
 def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
-                                       question_text, deadline):
+                                       question_text, deadline, full_scheme_ocr_text=''):
     def time_left() -> float:
         return _time_left(deadline)
 
@@ -520,20 +627,19 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
         student_text, scheme_key, n=3, timeout_seconds=time_left()
     )
 
-    # Route single-AO, level-based questions through the independent-
-    # specialists marking architecture instead of the existing aggregation +
+    # Route single-AO, level-based questions through the Luna pipeline
+    # (specialists/luna_pipeline.py) instead of the existing aggregation +
     # single-call final marking. Anything with several AOs, point-based
     # questions (stored with no level threads, e.g. Q1), or descriptor IDs
-    # the climbing code can't parse keeps using the existing pipeline below.
-    specialist_ao = None
+    # that can't be parsed keeps using the existing pipeline below. The
+    # specialist engine (specialists/orchestrate.py) is kept but not called.
+    single_ao = None
     try:
         _probe_thread_extraction = _json.loads(thread_extraction)
         if isinstance(_probe_thread_extraction, dict):
-            specialist_ao = general_engine_ao(_probe_thread_extraction)
+            single_ao = general_engine_ao(_probe_thread_extraction)
     except (TypeError, _json.JSONDecodeError):
-        specialist_ao = None
-    use_specialists = specialist_ao is not None
-    specialist_engine = ENGINE_GENERAL
+        single_ao = None
 
     cost_tracker.set_stage("holistic")
     raw = generate_llm_response(
@@ -551,12 +657,9 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
     )
     time_left()
 
-    if use_specialists:
-        ao_key, ao_raw = specialist_ao
-        aggregation = {
-            "status": "skipped",
-            "reason": f"Using specialist marking architecture ({specialist_engine}) for {ao_key}",
-        }
+    if single_ao is not None:
+        ao_key, ao_raw = single_ao
+        aggregation = {"status": "skipped", "reason": f"Using Luna marking for {ao_key}"}
         try:
             ao = {
                 "ao": ao_key,
@@ -571,47 +674,30 @@ def _mark_student_text_within_deadline(raw_text, scheme_text, thread_extraction,
             )
             if final_result is not None:
                 print(f"[RELEVANCE] off-task: holistic mark {raw['score']} "
-                      f"-> final mark {final_result['result']['score']}; specialists skipped", flush=True)
+                      f"-> final mark {final_result['result']['score']}; Luna skipped", flush=True)
             else:
-                cost_tracker.set_stage("specialists")
-                # Every specialist call inside is bounded by the deadline set in
-                # _mark_student_text (llm_service.marking_deadline).
-                specialist_result = mark_ao_with_specialists(
-                    question=selected_question,
-                    essay_text=raw_text,
-                    ao=ao,
-                    engine=specialist_engine,
-                    holistic_level=_holistic_level(raw),
-                    examples=get_examples_by_band(scheme_key, exclude_texts=(raw_text,)),
+                cost_tracker.set_stage("luna")
+                pipeline = run_luna_pipeline(
+                    selected_question, student_text, scheme_text, _clean_scheme_ocr(full_scheme_ocr_text),
+                    thread_extraction, deadline,
                 )
-                final_result = resolve_specialist_final_result(specialist_result, ao["threads"])
+                final_result = resolve_luna_final_result(pipeline, ao_key, ao, scheme_key)
+                print(f"[LUNA] final result {final_result['status']}", flush=True)
         except (ValueError, TypeError, KeyError, _json.JSONDecodeError) as e:
-            final_result = {"status": "skipped", "reason": str(e)}
-            print("[FINAL MARKING] Skipped (specialists): required inputs unavailable", flush=True)
+            # pydantic's ValidationError message embeds model output.
+            reason = type(e).__name__ if isinstance(e, ValidationError) else str(e)
+            final_result = {"status": "skipped", "reason": reason}
+            print("[FINAL MARKING] Skipped (Luna): required inputs unavailable", flush=True)
         except (ExtractionError, ms_ocr_sanitisation.TokenMismatchError) as e:
             final_result = {"status": "failed", "reason": str(e)}
-            print("[FINAL MARKING] Failed (specialists): result could not be verified", flush=True)
-        if (final_result["status"] == "complete"
-                and final_result.get("marking_route") != "holistic_off_task"):
-            # The mark and evidence are fixed before this optional call. Leave
-            # enough of the worker deadline to return and store them even if
-            # feedback times out or its response fails validation.
-            feedback_deadline = min(deadline - 15, time.monotonic() + 20)
-            if feedback_deadline > time.monotonic() + 1:
-                try:
-                    cost_tracker.set_stage("feedback")
-                    with marking_deadline(feedback_deadline):
-                        feedback = generate_quote_feedback(
-                            selected_question, specialist_result, ao["threads"], student_text
-                        )
-                    if feedback["quote_feedback"]:
-                        final_result["quote_feedback"] = feedback["quote_feedback"]
-                    if feedback["thread_comments"]:
-                        final_result["thread_comments"] = feedback["thread_comments"]
-                    if feedback.get("level_summary"):
-                        final_result["level_summary"] = feedback["level_summary"]
-                except Exception as exc:
-                    print(f"[FEEDBACK] optional generation skipped reason={type(exc).__name__}", flush=True)
+            print("[FINAL MARKING] Failed (Luna): result could not be verified", flush=True)
+        except MarkingDeadlineExceeded:
+            raise
+        except Exception as e:
+            # Anything unexpected keeps the holistic mark; a 500 here would
+            # make the worker re-run holistic + Luna three times.
+            final_result = {"status": "failed", "reason": type(e).__name__}
+            print(f"[FINAL MARKING] Failed (Luna): unexpected {type(e).__name__}", flush=True)
     else:
         try:
             rubric_breakdown = raw.get("rubric_breakdown", [])

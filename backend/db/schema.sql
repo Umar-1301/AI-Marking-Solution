@@ -104,10 +104,41 @@ BEGIN
         mark_scheme_file_name NVARCHAR(255) NOT NULL,
         mark_scheme_mime_type NVARCHAR(100) NOT NULL,
         mark_scheme_ocr       INT           NULL,
+        class_feedback_hash   NVARCHAR(64)  NULL,
+        class_feedback_text   NVARCHAR(350) NULL,
+        class_feedback_at     DATETIME2(3)  NULL,
+        class_feedback_status NVARCHAR(16)  NULL,
+        class_feedback_pending_hash NVARCHAR(64) NULL,
+        class_feedback_status_at DATETIME2(3) NULL,
         created_at            NVARCHAR(30)  NOT NULL
             CONSTRAINT DF_lessons_created_at DEFAULT (CONVERT(VARCHAR(19), SYSUTCDATETIME(), 120))
     );
 END;
+GO
+
+IF COL_LENGTH(N'dbo.lessons', N'class_feedback_hash') IS NULL
+    ALTER TABLE dbo.lessons ADD class_feedback_hash NVARCHAR(64) NULL;
+GO
+IF COL_LENGTH(N'dbo.lessons', N'class_feedback_text') IS NULL
+    ALTER TABLE dbo.lessons ADD class_feedback_text NVARCHAR(350) NULL;
+GO
+IF COL_LENGTH(N'dbo.lessons', N'class_feedback_at') IS NULL
+    ALTER TABLE dbo.lessons ADD class_feedback_at DATETIME2(3) NULL;
+GO
+-- A class feedback generation in progress or failed, for the marks it was for
+-- (lessonDb.claimClassFeedback). See migrations/20261214-class-feedback.sql.
+IF COL_LENGTH(N'dbo.lessons', N'class_feedback_status') IS NULL
+    ALTER TABLE dbo.lessons ADD class_feedback_status NVARCHAR(16) NULL;
+GO
+IF COL_LENGTH(N'dbo.lessons', N'class_feedback_pending_hash') IS NULL
+    ALTER TABLE dbo.lessons ADD class_feedback_pending_hash NVARCHAR(64) NULL;
+GO
+IF COL_LENGTH(N'dbo.lessons', N'class_feedback_status_at') IS NULL
+    ALTER TABLE dbo.lessons ADD class_feedback_status_at DATETIME2(3) NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_lessons_class_feedback_status')
+    ALTER TABLE dbo.lessons ADD CONSTRAINT CK_lessons_class_feedback_status
+        CHECK (class_feedback_status IS NULL OR class_feedback_status IN (N'generating', N'failed'));
 GO
 
 IF COL_LENGTH('dbo.lessons', 'session_submitted_at') IS NULL
@@ -506,6 +537,7 @@ BEGIN
         student_grade NVARCHAR(MAX) NOT NULL,
         aggregation_result NVARCHAR(MAX) NULL,
         final_result NVARCHAR(MAX) NULL,
+        general_marking NVARCHAR(MAX) NULL,
         marked_at     NVARCHAR(30)  NOT NULL
             CONSTRAINT DF_marking_results_marked_at DEFAULT (CONVERT(VARCHAR(19), SYSUTCDATETIME(), 120)),
         CONSTRAINT UQ_marking_lesson_student UNIQUE (lesson_id, student_id)
@@ -524,6 +556,15 @@ IF COL_LENGTH(N'dbo.marking_results', N'final_result') IS NULL
 BEGIN
     ALTER TABLE dbo.marking_results
     ADD final_result NVARCHAR(MAX) NULL;
+END;
+GO
+
+-- The local Luna batch's range (backend/scripts/run-luna-batch.mjs). Live
+-- marking never writes it; it is NULL on every row the app marks.
+IF COL_LENGTH(N'dbo.marking_results', N'general_marking') IS NULL
+BEGIN
+    ALTER TABLE dbo.marking_results
+    ADD general_marking NVARCHAR(MAX) NULL;
 END;
 GO
 

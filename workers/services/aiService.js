@@ -1,6 +1,16 @@
 import FormData from 'form-data'
 import fetch from 'node-fetch'
 
+// Below Starlette's 1 MB multipart field limit. An empty value makes the AI
+// service skip the Luna range, so the essay keeps its holistic mark with the
+// "Earlier mark" notice instead of the whole lesson failing.
+export const MAX_FULL_SCHEME_OCR_BYTES = 900 * 1024
+
+export function schemeTextForAi(text) {
+    const value = text ?? ''
+    return Buffer.byteLength(value, 'utf8') > MAX_FULL_SCHEME_OCR_BYTES ? '' : value
+}
+
 const AI_SERVICE_URL = process.env.AI_SERVICE_URL || 'http://localhost:8000'
 
 export async function getMarkFromAIWithSchemeText(
@@ -10,7 +20,7 @@ export async function getMarkFromAIWithSchemeText(
     // questionText: the wording the teacher confirmed for this lesson
     // (teacher_ocr.confirmed_question_text), or '' for lessons created before
     // confirmation existed -- the AI service then falls back to the scheme.
-    { questionText = '', signal, deadlineAt, jobId, attemptId } = {}
+    { questionText = '', fullSchemeOcrText = '', signal, deadlineAt, jobId, attemptId } = {}
 ) {
     const form = new FormData()
     form.append('student_work', studentWorkFile.buffer, {
@@ -18,6 +28,8 @@ export async function getMarkFromAIWithSchemeText(
         contentType: studentWorkFile.mimetype,
     })
     form.append('scheme_text', schemeText)
+    // The lesson's whole saved mark-scheme OCR: the Luna range reads it.
+    form.append('full_scheme_ocr_text', schemeTextForAi(fullSchemeOcrText))
     form.append('thread_extraction', threadExtraction)
     form.append('question_text', questionText ?? '')
 
@@ -106,11 +118,13 @@ export async function getStudentOcrPdf(chunk, options = {}) {
 // The batch path's marking call: same contract as getMarkFromAIWithSchemeText,
 // including the confirmed question, but with the OCR text already extracted.
 export async function getMarkFromOcrText(
-    studentOcrText, schemeText, threadExtraction, { questionText = '', ...options } = {}
+    studentOcrText, schemeText, threadExtraction,
+    { questionText = '', fullSchemeOcrText = '', ...options } = {}
 ) {
     const form = new FormData()
     form.append('student_ocr_text', studentOcrText)
     form.append('scheme_text', schemeText)
+    form.append('full_scheme_ocr_text', schemeTextForAi(fullSchemeOcrText))
     form.append('thread_extraction', threadExtraction)
     form.append('question_text', questionText ?? '')
     return postBatchForm('/mark-with-ocr-text', form, options)

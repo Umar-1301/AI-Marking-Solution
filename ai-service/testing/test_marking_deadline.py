@@ -160,8 +160,8 @@ class SharedMarkingPathTests(unittest.TestCase):
         self.main = main
 
     def _patches(self, specialist_calls):
-        def specialists(**kwargs):
-            specialist_calls.append(kwargs)
+        def luna(question, *args):
+            specialist_calls.append({"question": question})
             raise llm_service.MarkingDeadlineExceeded("Student marking timed out")
 
         return [
@@ -169,7 +169,7 @@ class SharedMarkingPathTests(unittest.TestCase):
             patch.object(self.main, "generate_llm_response", return_value={
                 "score": 5, "maxScore": 15, "rubric_breakdown": [{"awarded_band": "Level 2"}],
             }),
-            patch.object(self.main, "mark_ao_with_specialists", side_effect=specialists),
+            patch.object(self.main, "run_luna_pipeline", side_effect=luna),
         ]
 
     def _run(self, call, patches):
@@ -181,7 +181,7 @@ class SharedMarkingPathTests(unittest.TestCase):
             for p in patches:
                 p.stop()
 
-    def test_batch_path_uses_the_specialists_with_the_confirmed_question(self):
+    def test_batch_path_uses_luna_with_the_confirmed_question(self):
         calls = []
         with self.assertRaises(HTTPException) as error:
             self._run(self.main.mark_with_ocr_text(
@@ -193,7 +193,6 @@ class SharedMarkingPathTests(unittest.TestCase):
             ), self._patches(calls))
         self.assertEqual(error.exception.status_code, 504)
         self.assertEqual(calls[0]["question"], "How does the writer create tension?")
-        self.assertEqual(calls[0]["engine"], "general")
 
     def test_single_file_path_uses_the_same_marking(self):
         calls = []
@@ -211,7 +210,7 @@ class SharedMarkingPathTests(unittest.TestCase):
                 x_student_marking_deadline=None,
             ), patches)
         self.assertEqual(error.exception.status_code, 504)
-        # No confirmed question: the specialists fall back to the scheme's summary.
+        # No confirmed question: Luna falls back to the scheme's summary.
         self.assertEqual(calls[0]["question"], "Scheme summary")
 
 

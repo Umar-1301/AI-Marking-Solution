@@ -105,6 +105,7 @@ export async function processMarkingRequest(job, attemptId, deadlineAt, signal) 
         threadExtraction,
         {
             questionText: ocrRow.confirmed_question_text ?? '',
+            fullSchemeOcrText: ocrRow.ocr_text ?? '',
             signal, deadlineAt, jobId, attemptId,
         }
     )
@@ -307,7 +308,7 @@ async function runOwnedAttempt(job, attemptId, deadlineAt) {
     const controller = new AbortController()
     const remainingMs = Math.max(0, new Date(deadlineAt).getTime() - Date.now())
     const deadlineTimer = setTimeout(() => {
-        controller.abort(new Error('Student marking exceeded five minutes'))
+        controller.abort(new Error('Student marking exceeded fifteen minutes'))
     }, Math.min(remainingMs, MARKING_TIMEOUT_MS))
 
     let stopped = false

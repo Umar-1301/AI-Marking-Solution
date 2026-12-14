@@ -11,6 +11,7 @@
 # prepare() runs sanitize + wrap, and is what main.py calls before the
 # extraction request; verify_token() is what it calls after, on the response.
 
+import logging
 import re
 import secrets
 import unicodedata
@@ -110,12 +111,57 @@ def prepare(text: str) -> tuple[str, str]:
     return wrap_for_prompt(sanitize(text))
 
 
-def verify_token(expected_token: str, reported_token) -> None:
+# The same logger observability/event_log.py configures; named here rather
+# than imported so this module keeps no app imports.
+_logger = logging.getLogger("ai-service")
+_MAX_COMPARED = 200
+
+
+def _edits(a: str, b: str) -> int:
+    """Levenshtein distance: characters added, dropped or changed."""
+    previous = list(range(len(b) + 1))
+    for i, char_a in enumerate(a, 1):
+        current = [i]
+        for j, char_b in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1,
+                               previous[j - 1] + (char_a != char_b)))
+        previous = current
+    return previous[-1]
+
+
+def token_shape(expected_token: str, reported_token) -> str:
+    """What a mismatched token looks like, without either token's value: a
+    copying slip (a few edits, the wrong case, extra text around it) reads
+    differently in the log from an empty or unrelated value."""
+    if not isinstance(reported_token, str):
+        return "no token returned"
+    if not reported_token.strip():
+        return "an empty token"
+    if reported_token.strip() == expected_token:
+        return "the issued token with whitespace around it"
+    if reported_token.lower() == expected_token:
+        return "the issued token in a different case"
+    if expected_token in reported_token.lower():
+        return f"the issued token inside {len(reported_token) - len(expected_token)} extra characters"
+    if len(reported_token) > _MAX_COMPARED:
+        return f"{len(reported_token)} characters, not compared"
+    kind = "hex" if re.fullmatch(r"[0-9a-fA-F]+", reported_token) else "not all hex"
+    edits = _edits(reported_token.lower(), expected_token)
+    return (f"{len(reported_token)} characters ({kind}), "
+            f"{edits} edit{'' if edits == 1 else 's'} from the issued token")
+
+
+def verify_token(expected_token: str, reported_token, source: str = "") -> None:
     # Deliberately not a boolean return — a mismatch here is serious enough
     # that it should be impossible for a caller to accidentally ignore it by
     # forgetting an `if`. Raises on any failure to match, including the model
     # omitting the field entirely (reported_token is None).
+    # A mismatch is logged by its shape only (token_shape), so the log can
+    # tell a copying slip from a forged or missing token; source names the
+    # call. The exception message is unchanged for existing callers.
     if not isinstance(reported_token, str) or reported_token != expected_token:
+        _logger.warning("[SECURITY] Delimiter token mismatch%s: %s",
+                        f" ({source})" if source else "", token_shape(expected_token, reported_token))
         raise TokenMismatchError(
             f"Delimiter token mismatch: expected {expected_token!r}, "
             f"model reported {reported_token!r}"

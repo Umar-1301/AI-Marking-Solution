@@ -210,6 +210,21 @@ export async function getMarkingResults(lessonId) {
     }
 }
 
+// The class takeaway (backend routes/classFeedback.js). Answers at once with
+// its status; while 'preparing', the panel asks again. retry: the panel's Try
+// again, which is the only thing that starts a failed generation again. The
+// JSON body is required: the route refuses anything a cross-site form could send.
+export async function getClassFeedback(lessonId, { retry = false } = {}) {
+    const response = await fetch(`${API_BASE}/lessons/${lessonId}/class-feedback`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(retry ? { retry: true } : {}),
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(data.error || 'Could not generate class feedback')
+    return data
+}
+
 // Teacher review (backend routes/review.js). The backend returns 404 while
 // TEACHER_REVIEW_ENABLED is off; err.status lets pages tell that apart.
 async function reviewRequest(path, options, fallbackMessage) {
@@ -244,6 +259,28 @@ export async function saveReview(lessonId, studentId, body) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
     }, 'Failed to save review')
+}
+
+// The teacher's mark picked from a Luna range (backend routes/pickMark.js).
+// Works with teacher review on or off. Returns { level, mark }.
+export async function pickMark(lessonId, studentId, mark) {
+    return reviewRequest(`${lessonId}/results/${studentId}/mark`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mark }),
+    }, 'Failed to save the mark')
+}
+
+// Marks an "Earlier mark" essay again from its uploaded file (backend
+// routes/retryMarking.js). Returns { jobId }; GET /job-status follows it.
+// The empty JSON body is required: the route refuses anything a cross-site
+// form could send.
+export async function retryMarking(lessonId, studentId) {
+    return reviewRequest(`${lessonId}/results/${studentId}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+    }, 'Could not retry marking')
 }
 
 // Requests a short-lived, write-only SAS URL and unique upload ID scoped to

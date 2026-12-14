@@ -193,10 +193,12 @@ class BatchOcrTest(unittest.TestCase):
                 "student_ocr_text": "answer",
                 "scheme_text": "scheme",
                 "thread_extraction": "{}",
+                "full_scheme_ocr_text": "Whole paper OCR",
             })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["student_ocr_text"], "answer")
         self.assertEqual(mark.call_args.args[:3], ("answer", "scheme", "{}"))
+        self.assertEqual(mark.call_args.args[-1], "Whole paper OCR")
 
     @patch.object(ocr, "save_raw_student_ocr_response")
     @patch.object(ocr, "record_batch_ocr_request")

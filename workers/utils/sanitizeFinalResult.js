@@ -1,3 +1,5 @@
+import { sanitizeLuna } from './sanitizeLuna.js'
+
 const isObject = value => value && typeof value === 'object' && !Array.isArray(value)
 const text = value => typeof value === 'string' ? value.trim() : ''
 
@@ -140,7 +142,9 @@ function sanitizeModelResult(value) {
     }
 }
 
-export function sanitizeFinalResult(value) {
+// studentText: the essay as stored (trimmed); offset: how far the AI
+// service's positions shift to land on it (Luna improvements only).
+export function sanitizeFinalResult(value, { studentText = '', offset = 0 } = {}) {
     if (!isObject(value)) return null
     if (value.status === 'skipped' || value.status === 'failed') {
         const modelResult = value.status === 'failed'
@@ -154,6 +158,9 @@ export function sanitizeFinalResult(value) {
     }
 
     const invalid = { status: 'failed', reason: 'Invalid final marking result' }
+    // Luna results (spec 2026-12-11): quotes must be in the essay, a mark
+    // without quotes is allowed, and cards say only what works.
+    const luna = value.marking_route === 'luna'
     const result = value.result
     if (value.status !== 'complete' || !isObject(result)) return invalid
     if (!Number.isInteger(result.score) || !Number.isInteger(result.max_score)
@@ -195,7 +202,8 @@ export function sanitizeFinalResult(value) {
         if (!isObject(item) || !text(item.evidence_id) || evidenceIds.has(item.evidence_id)
             || !text(item.quote) || !text(item.explanation) || !text(item.summary)
             || !Array.isArray(item.descriptor_ids) || item.descriptor_ids.length === 0
-            || item.descriptor_ids.some(id => !text(id))) return invalid
+            || item.descriptor_ids.some(id => !text(id))
+            || (luna && !studentText.includes(item.quote))) return invalid
         evidenceIds.add(item.evidence_id)
         evidence.push({
             evidenceId: text(item.evidence_id),
@@ -209,7 +217,7 @@ export function sanitizeFinalResult(value) {
         && result.teacher_review_required === true
         && breakdown.length === 1
         && /^(?:(?:Level|Band)\s*)?[01]$/i.test(breakdown[0].awardedBand)
-    if (result.score > 0 && evidence.length === 0 && !holisticOffTask) return invalid
+    if (result.score > 0 && evidence.length === 0 && !holisticOffTask && !luna) return invalid
 
     // This is display-only text. Invalid or missing feedback never changes
     // the validated mark or the original evidence mapping above.
@@ -223,7 +231,7 @@ export function sanitizeFinalResult(value) {
             const ids = item.evidence_ids.map(text)
             const quote = item.quote
             if (!text(quote) || !text(item.summary)
-                || !text(item.explanation) || text(item.summary).length > 240
+                || (!luna && !text(item.explanation)) || text(item.summary).length > 240
                 || text(item.explanation).length > 240
                 || new Set(ids).size !== ids.length
                 || ids.some(id => assignedIds.has(id))
@@ -264,13 +272,23 @@ export function sanitizeFinalResult(value) {
         }
     }
 
+    const engine = sanitizeEngine(result.engine, result.max_score)
+    let lunaBlock = null
+    if (luna) {
+        lunaBlock = sanitizeLuna(value.luna, {
+            score: result.score, maxScore: result.max_score, studentText, offset, evidenceIds,
+        })
+        if (!lunaBlock || engine?.mark !== result.score) return invalid
+    }
+
     return {
         status: 'complete',
-        ...(holisticOffTask ? { markingRoute: 'holistic_off_task' } : {}),
+        ...(holisticOffTask ? { markingRoute: 'holistic_off_task' } : luna ? { markingRoute: 'luna' } : {}),
         ...(quoteFeedback.length > 0 ? { quoteFeedback } : {}),
         ...(threadComments.length > 0 ? { threadComments } : {}),
         ...(text(value.level_summary).length > 0 && text(value.level_summary).length <= 140
             ? { levelSummary: text(value.level_summary) } : {}),
+        ...(lunaBlock ? { luna: lunaBlock } : {}),
         result: {
             score: result.score,
             originalScore: result.original_score,
@@ -286,7 +304,7 @@ export function sanitizeFinalResult(value) {
             featuredEvidenceByThread: sanitizeFeaturedEvidenceByThread(
                 result.featured_evidence_by_thread, evidence
             ),
-            engine: sanitizeEngine(result.engine, result.max_score),
+            engine,
         },
     }
 }

@@ -53,3 +53,38 @@ test('it stays when the teacher kept the band and only changed the mark', () => 
     const view = scoreView(result, { level: 4, mark: 12, maxMark: 15, suggested: { level: 4, mark: 11 } })
     assert.deepEqual(whyThisLevel({ result, view, levelSummary: summary }), [{ label: null, text: summary }])
 })
+
+// Luna ranges across two levels carry a summary for each level in the range.
+const lunaResult = {
+    score: 6, maxScore: 15,
+    breakdown: [{ section: 'AO4', awardedBand: 'Level 2', marks: 6, maxMarks: 15 }],
+    engine: { level: 2, mark: 6 },
+}
+const LOWER = 'Clear comments on fear, but your judgements stay simple.'
+const HIGHER = 'Your analysis of the verb lifts this into the higher band.'
+const levelSummaries = [{ level: 2, summary: LOWER }, { level: 3, summary: HIGHER }]
+
+test("with a summary for each level, the row explains the level it shows", () => {
+    assert.deepEqual(
+        whyThisLevel({ result: lunaResult, view: scoreView(lunaResult), levelSummary: summary,
+            levelSummaries, level: 2 }),
+        [{ label: null, text: LOWER }]
+    )
+})
+
+test("after the teacher moves the level, it explains the teacher's level instead of hiding", () => {
+    const view = scoreView(lunaResult, { level: 3, mark: 7, maxMark: 15, suggested: { level: 2, mark: 6 } })
+    assert.deepEqual(
+        whyThisLevel({ result: lunaResult, view, levelSummary: summary, levelSummaries, level: 3 }),
+        [{ label: null, text: HIGHER }]
+    )
+})
+
+test('a level with no summary of its own falls back to the old rules', () => {
+    const view = scoreView(lunaResult, { level: 4, mark: 11, maxMark: 15, suggested: { level: 2, mark: 6 } })
+    assert.deepEqual(whyThisLevel({ result: lunaResult, view, levelSummary: summary, levelSummaries, level: 4 }), [])
+    assert.deepEqual(
+        whyThisLevel({ result: lunaResult, view: scoreView(lunaResult), levelSummary: summary, level: 2 }),
+        [{ label: null, text: summary }]
+    )
+})

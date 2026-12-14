@@ -215,9 +215,11 @@ class SpecialistFeedbackTests(unittest.TestCase):
         fake_response.choices[0].message.parsed.delimiter_token = f"<<<END_MARK_SCHEME_OCR_{'b' * 32}>>>"
         with patch("specialists.feedback.ms_ocr_sanitisation.wrap_for_prompt", return_value=("wrapped", token)), \
              patch("specialists.feedback._specialist_parse", return_value=fake_response):
-            with self.assertRaises(FeedbackGenerationError):
+            with self.assertLogs("ai-service", level="WARNING") as logs, \
+                 self.assertRaises(FeedbackGenerationError):
                 generate_quote_feedback("How is danger shown?", specialist_result(), THREADS,
                                         "The storm hides the path. She keeps walking.")
+        self.assertIn("Delimiter token mismatch (quote feedback):", "\n".join(logs.output))
 
     def test_shared_quote_is_one_card_with_both_threads_and_one_explanation(self):
         groups = collect_quote_context(
@@ -337,108 +339,6 @@ class SpecialistFeedbackTests(unittest.TestCase):
             )
         self.assertEqual(len(bundle["quote_feedback"]), 2)
         self.assertEqual(bundle["thread_comments"], [])
-
-    def test_marking_keeps_original_mark_and_evidence_with_separate_feedback(self):
-        import main
-
-        cards = [{
-            "evidence_ids": ["a-1", "b-1"], "quote": "The storm hides the path.",
-            "summary": "A convincing sense of danger",
-            "explanation": "The obscured path makes danger concrete and supports the student's judgement.",
-        }]
-        thread_extraction = {
-            "marks_available": 6,
-            "assessment_objectives": {
-                "AO4": {
-                    "band_marks": [
-                        {"band": "Level 1", "marks": "1-3"},
-                        {"band": "Level 2", "marks": "4-6"},
-                    ],
-                    "threads": THREADS,
-                },
-            },
-        }
-        scheme = {
-            "description": "How is danger shown?",
-            "assessment_objectives": [{"ao": "AO4", "description": "Evaluate the text"}],
-        }
-        with patch.object(main, "get_similar", return_value=[]), \
-             patch.object(main, "get_examples_by_band", return_value=[]), \
-             patch.object(main, "generate_llm_response", return_value={
-                 "score": 2, "maxScore": 6, "rubric_breakdown": [{"awarded_band": "Level 1"}],
-             }), \
-             patch.object(main, "mark_ao_with_specialists", return_value=specialist_result()), \
-             patch.object(main, "generate_quote_feedback", return_value={
-                 "quote_feedback": cards,
-                 "thread_comments": [
-                     {"thread_key": "a", "label": "Ideas and interpretation",
-                      "comment": "You explain how the setting creates danger."},
-                     {"thread_key": "b", "label": "Judgement about the text",
-                      "comment": "Your judgement is supported but needs more development."},
-                 ],
-             }) as feedback:
-            result = main._mark_ocr_text(
-                "The storm hides the path. She keeps walking.",
-                json.dumps(scheme), json.dumps(thread_extraction), "How is danger shown?",
-                time.monotonic() + 60,
-            )
-
-        self.assertEqual(result["score"], 2)
-        self.assertEqual(result["final_result"]["result"]["score"], 5)
-        self.assertEqual(result["final_result"]["quote_feedback"], cards)
-        self.assertEqual(len(result["final_result"]["thread_comments"]), 2)
-        self.assertEqual(
-            result["final_result"]["result"]["evidence"],
-            resolve_specialist_final_result(specialist_result(), THREADS)["result"]["evidence"],
-        )
-        feedback.assert_called_once()
-
-    def test_feedback_failure_keeps_the_mark_and_does_not_retry_marking(self):
-        import main
-
-        with patch.object(main, "get_similar", return_value=[]), \
-             patch.object(main, "get_examples_by_band", return_value=[]), \
-             patch.object(main, "general_engine_ao", return_value=("AO4", {
-                 "band_marks": [], "threads": THREADS,
-             })), \
-             patch.object(main, "generate_llm_response", return_value={
-                 "score": 2, "maxScore": 6, "rubric_breakdown": [{"awarded_band": "Level 1"}],
-             }), \
-             patch.object(main, "mark_ao_with_specialists", return_value=specialist_result()) as specialist, \
-             patch.object(main, "generate_quote_feedback", side_effect=FeedbackGenerationError("failed")):
-            result = main._mark_ocr_text(
-                "The storm hides the path.",
-                json.dumps({"description": "How is danger shown?"}),
-                json.dumps({"marks_available": 6}),
-                "How is danger shown?", time.monotonic() + 60,
-            )
-        self.assertEqual(result["final_result"]["status"], "complete")
-        self.assertEqual(result["final_result"]["result"]["score"], 5)
-        self.assertEqual(len(result["final_result"]["result"]["evidence"]), 3)
-        self.assertNotIn("quote_feedback", result["final_result"])
-        specialist.assert_called_once()
-
-    def test_feedback_is_skipped_when_the_marking_deadline_is_close(self):
-        import main
-
-        with patch.object(main, "get_similar", return_value=[]), \
-             patch.object(main, "get_examples_by_band", return_value=[]), \
-             patch.object(main, "general_engine_ao", return_value=("AO4", {
-                 "band_marks": [], "threads": THREADS,
-             })), \
-             patch.object(main, "generate_llm_response", return_value={
-                 "score": 2, "maxScore": 6, "rubric_breakdown": [{"awarded_band": "Level 1"}],
-             }), \
-             patch.object(main, "mark_ao_with_specialists", return_value=specialist_result()), \
-             patch.object(main, "generate_quote_feedback") as feedback:
-            result = main._mark_ocr_text(
-                "The storm hides the path.",
-                json.dumps({"description": "How is danger shown?"}),
-                json.dumps({"marks_available": 6}),
-                "How is danger shown?", time.monotonic() + 10,
-            )
-        self.assertEqual(result["final_result"]["result"]["score"], 5)
-        feedback.assert_not_called()
 
 
 if __name__ == "__main__":

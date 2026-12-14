@@ -121,14 +121,13 @@ class OffTaskRelevanceTests(unittest.TestCase):
         raw["question_mismatch"] = True
         self.assertIsNone(off_task_final_result(raw, "AO4", AO, ESSAY, QUESTION))
 
-    def test_main_skips_specialists_and_feedback_for_off_task(self):
+    def test_main_skips_luna_for_off_task(self):
         import main
 
         extraction = {"marks_available": 15, "assessment_objectives": {"AO4": AO}}
         with patch.object(main, "get_similar", return_value=[]), \
              patch.object(main, "generate_llm_response", return_value=holistic()), \
-             patch.object(main, "mark_ao_with_specialists") as specialists, \
-             patch.object(main, "generate_quote_feedback") as feedback:
+             patch.object(main, "run_luna_pipeline") as luna:
             result = main._mark_ocr_text(
                 ESSAY, json.dumps({"description": "Evaluate texts critically"}),
                 json.dumps(extraction), QUESTION, time.monotonic() + 60,
@@ -136,8 +135,7 @@ class OffTaskRelevanceTests(unittest.TestCase):
         self.assertEqual(result["score"], 3)
         self.assertEqual(result["final_result"]["marking_route"], "holistic_off_task")
         self.assertEqual(result["final_result"]["result"]["score"], 3)
-        specialists.assert_not_called()
-        feedback.assert_not_called()
+        luna.assert_not_called()
 
 
 if __name__ == "__main__":

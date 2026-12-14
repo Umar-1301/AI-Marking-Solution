@@ -1,22 +1,28 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useParams, useNavigate, Link, Navigate } from 'react-router-dom'
-import { getLesson, getStudents, getMarkingResults } from '../services/api'
+import { getLesson, getStudents, getMarkingResults, getMarkingJobStatuses, pickMark, retryMarking } from '../services/api'
+import ErrorBanner from '../components/ErrorBanner'
+import ClassFeedbackOverview from '../components/ClassFeedbackOverview'
 import FeedbackRow from '../components/FeedbackRow'
 import FeedbackOverall from '../components/FeedbackOverall'
 import FeedbackScript from '../components/FeedbackScript'
+import LunaScript from '../components/LunaScript'
+import RetryMarking from '../components/RetryMarking'
 import { ImproveMark, WorksMark } from '../components/FeedbackMarks'
 import WrongQuestionWarning from '../components/WrongQuestionWarning'
 import { feedbackResult } from '../utils/feedbackResult'
 import { whyThisLevel } from '../utils/levelSummary'
+import { lunaView } from '../utils/lunaView'
+import { canRetryMarking, runningRetries, updateRetries, withNewResult } from '../utils/retryMarking'
 import { couldBeText } from '../utils/reviewText'
 import { scoreView } from '../utils/scoreView'
-import { reviewPath } from '../utils/sessionRoutes'
+import { feedbackBackPath, reviewPath } from '../utils/sessionRoutes'
 
 function StudentFeedback({ fromSessions = false }) {
   const { lessonId } = useParams()
   const navigate      = useNavigate()
   const missingLessonPath = fromSessions ? '/marking-sessions' : '/'
-  const backPath = fromSessions ? '/marking-sessions' : `/student-marking/${lessonId}`
+  const backPath = feedbackBackPath(lessonId, fromSessions)
 
   const [lesson,   setLesson]   = useState(null)
   const [students, setStudents] = useState([])
@@ -29,6 +35,20 @@ function StudentFeedback({ fromSessions = false }) {
   const [resultsError,   setResultsError]   = useState(null)
   const [notFound,       setNotFound]       = useState(false)
   const [openIds, setOpenIds] = useState({})
+  // Luna rows: which view is open, and the mark being saved from the picker.
+  const [lunaTabs, setLunaTabs] = useState({})
+  const [picks, setPicks] = useState({})
+  const [pickError, setPickError] = useState(null)
+  // Earlier mark rows being marked again (utils/retryMarking.js).
+  const [retrying, setRetrying] = useState({})
+
+  const applyResults = useCallback(data => {
+    setResults(data.results)
+    setBlindPendingIds(data.blindPendingStudentIds)
+    setReviewAvailable(data.reviewAvailable)
+    setChecks(data.checks)
+    setChecked(data.checked)
+  }, [])
 
   // Same direct-visit/refresh pattern as StudentMarking: re-derive everything
   // from lessonId alone rather than trusting router state.
@@ -49,15 +69,44 @@ function StudentFeedback({ fromSessions = false }) {
     // results" — those are different states and shouldn't look the same.
     getMarkingResults(lessonId)
       .then(data => {
-        setResults(data.results)
-        setBlindPendingIds(data.blindPendingStudentIds)
-        setReviewAvailable(data.reviewAvailable)
-        setChecks(data.checks)
-        setChecked(data.checked)
+        applyResults(data)
+        // A retry still running from before a refresh shows as retrying.
+        if (data.results.some(row => canRetryMarking(row))) {
+          getMarkingJobStatuses(lessonId)
+            .then(jobs => setRetrying(runningRetries(data.results, jobs)))
+            .catch(() => {})
+        }
       })
       .catch(err => setResultsError(err.message))
       .finally(() => setResultsLoading(false))
-  }, [lessonId])
+  }, [lessonId, applyResults])
+
+  // While a retry runs, check its job every few seconds, one request at a
+  // time (as StudentMarking does). Only the retry's state changes here: a
+  // finished retry waits for the teacher to show the new mark (showNewMark),
+  // so nothing on the page changes behind them.
+  const hasRunningRetry = Object.values(retrying).some(state => state.status === 'running')
+  useEffect(() => {
+    if (!lessonId || !hasRunningRetry) return
+
+    let cancelled = false
+    let timerId
+    const poll = async () => {
+      try {
+        const jobs = await getMarkingJobStatuses(lessonId)
+        if (!cancelled) setRetrying(previous => updateRetries(previous, jobs))
+      } catch {
+        // A failed status check keeps the last state; the next poll tries again.
+      } finally {
+        if (!cancelled) timerId = window.setTimeout(poll, 3000)
+      }
+    }
+    timerId = window.setTimeout(poll, 3000)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timerId)
+    }
+  }, [lessonId, hasRunningRetry])
 
   // Every marked script, plus blind checks whose feedback is held back, in
   // class-list order so the marks can be skimmed down the page.
@@ -82,11 +131,71 @@ function StudentFeedback({ fromSessions = false }) {
   const needsCheck = (studentId) => reviewAvailable && Boolean(checks?.byStudent?.[studentId])
   const checkCount = reviewAvailable ? checks?.count ?? 0 : 0
 
-  // The key explains the marks on next-step cards, so it only shows when at
-  // least one script has them.
+  // The key explains the marks on the quote cards, so it only shows when at
+  // least one script has them. Luna cards say only what works.
   const hasQuoteFeedback = results.some(row => feedbackResult(row).quoteFeedback.length > 0)
+  const hasImproveFeedback = results.some(row => !lunaView(row) && feedbackResult(row).quoteFeedback.length > 0)
 
   const toggle = (studentId) => setOpenIds(prev => ({ ...prev, [studentId]: !prev[studentId] }))
+
+  // Saves a mark picked from a Luna range. The pick shows at once; if saving
+  // fails it goes back to the previous mark and the error is shown.
+  const pick = async (studentId, luna, suggestedLevel, mark) => {
+    const previous = picks[studentId]?.mark ?? luna.pickedMark
+    setPickError(null)
+    setPicks(prev => ({ ...prev, [studentId]: { mark, status: 'saving' } }))
+    try {
+      const saved = await pickMark(lessonId, studentId, mark)
+      setChecked(prev => ({ ...prev, [studentId]: {
+        level: saved.level, mark: saved.mark, markRange: null, maxMark: luna.maxMark,
+        suggested: { level: suggestedLevel, mark: luna.midMark },
+      } }))
+      setPicks(prev => ({ ...prev, [studentId]: { mark: saved.mark, status: 'saved' } }))
+    } catch (err) {
+      setPicks(prev => ({ ...prev, [studentId]: { mark: previous, status: null } }))
+      setPickError(err.message)
+    }
+  }
+
+  // Marks an Earlier mark essay again from its uploaded file.
+  const retry = async (studentId) => {
+    setRetrying(prev => ({ ...prev, [studentId]: { status: 'starting' } }))
+    try {
+      const { jobId } = await retryMarking(lessonId, studentId)
+      setRetrying(prev => ({ ...prev, [studentId]: { status: 'running', jobId } }))
+    } catch (err) {
+      setRetrying(prev => ({ ...prev, [studentId]: { status: 'failed', error: err.message } }))
+    }
+  }
+
+  // Brings in a finished retry's new mark for that student only. Other rows,
+  // open rows and tabs stay as they are; the updates are functional so a
+  // mark saved meanwhile on another row isn't lost.
+  const showNewMark = async (studentId) => {
+    setRetrying(prev => ({ ...prev, [studentId]: { status: 'loading' } }))
+    try {
+      const data = await getMarkingResults(lessonId)
+      setResults(prev => withNewResult({ results: prev, checked: {}, checks: null }, data, studentId).results)
+      setChecked(prev => withNewResult({ results: [], checked: prev, checks: null }, data, studentId).checked)
+      setChecks(prev => data.checks ?? prev)
+      setRetrying(prev => {
+        const next = { ...prev }
+        delete next[studentId]
+        return next
+      })
+    } catch {
+      setRetrying(prev => ({ ...prev, [studentId]: {
+        status: 'complete', error: "Couldn't load the new mark. Try again.",
+      } }))
+    }
+  }
+
+  const retryTag = studentId => {
+    const status = retrying[studentId]?.status
+    if (status === 'starting' || status === 'running') return 'Retrying…'
+    if (status === 'complete' || status === 'loading') return 'Retry complete'
+    return 'Earlier mark'
+  }
 
   const tagsFor = (studentId, view, finalUnavailable, offTask) => [
     wrongQuestionNote(studentId) !== undefined && { label: 'Different question?', tone: 'wrong' },
@@ -94,7 +203,7 @@ function StudentFeedback({ fromSessions = false }) {
     view?.checkedByTeacher
       ? { label: 'Checked by you', tone: 'checked' }
       : needsCheck(studentId) && { label: 'Needs your check', tone: 'check' },
-    finalUnavailable && { label: 'Earlier mark', tone: 'muted' },
+    finalUnavailable && { label: retryTag(studentId), tone: 'muted' },
   ].filter(Boolean)
 
   return (
@@ -118,7 +227,7 @@ function StudentFeedback({ fromSessions = false }) {
           {hasQuoteFeedback && (
             <ul className="feedback-legend" aria-label="Key">
               <li><WorksMark />What works</li>
-              <li><ImproveMark />How to improve</li>
+              {hasImproveFeedback && <li><ImproveMark />How to improve</li>}
             </ul>
           )}
           {reviewAvailable && checkCount === 0 && (
@@ -135,6 +244,13 @@ function StudentFeedback({ fromSessions = false }) {
         <p className="student-marking-empty">No marked work yet.</p>
       ) : (
         <>
+          <ClassFeedbackOverview
+            lessonId={lessonId}
+            results={results}
+            checked={checked}
+            checkCount={checkCount}
+            blindPendingCount={blindPendingIds.length}
+          />
           {checkCount > 0 && (
             <div className="needs-check-banner feedback-banner" role="status">
               <p>
@@ -145,6 +261,7 @@ function StudentFeedback({ fromSessions = false }) {
             </div>
           )}
 
+          {pickError && <ErrorBanner message={pickError} />}
           <div className="feedback-list">
             {scripts.map(({ studentId, row }) => {
               if (!row) {
@@ -172,6 +289,9 @@ function StudentFeedback({ fromSessions = false }) {
 
               const { result, evidenceResult, quoteFeedback, threadComments, levelSummary, studentText, finalUnavailable } = feedbackResult(row)
               const view = scoreView(result, checked[studentId] ?? null)
+              const luna = lunaView(row, checked[studentId] ?? null)
+              const pickedMark = picks[studentId]?.mark ?? luna?.pickedMark
+              const adjustTo = reviewAvailable ? reviewPath(lessonId, fromSessions, studentId) : null
               const couldBe = reviewAvailable
                 ? couldBeText(result.engine?.level, result.engine?.borderline ? result.engine?.borderlineLevels : null)
                 : null
@@ -180,9 +300,14 @@ function StudentFeedback({ fromSessions = false }) {
                 <FeedbackRow
                   key={studentId}
                   name={nameFor(studentId)}
-                  why={whyThisLevel({ result, view, levelSummary, threadComments })}
+                  why={whyThisLevel({
+                    result, view, levelSummary, threadComments,
+                    levelSummaries: luna?.levelSummaries ?? [],
+                    level: checked[studentId]?.level ?? result.engine?.level ?? null,
+                  })}
                   view={view}
                   couldBe={couldBe}
+                  range={luna?.rangeText ?? null}
                   tags={tagsFor(studentId, view, finalUnavailable,
                     row.finalResult?.markingRoute === 'holistic_off_task')}
                   open={Boolean(openIds[studentId])}
@@ -196,22 +321,42 @@ function StudentFeedback({ fromSessions = false }) {
                       Final marking is unavailable for this result. Showing the earlier mark and feedback.
                     </p>
                   )}
-                  <FeedbackScript
-                    text={studentText}
-                    evidenceResult={evidenceResult}
-                    quoteFeedback={quoteFeedback}
-                    overview={
-                      <FeedbackOverall
-                        result={result}
-                        view={view}
-                        offTaskFeedback={row.finalResult?.markingRoute === 'holistic_off_task' ? {
-                          reason: row.result.answerRelevanceReason || levelSummary,
-                          nextStep: row.result.actionableSteps?.[0] ?? '',
-                        } : null}
-                        adjustTo={reviewAvailable ? reviewPath(lessonId, fromSessions, studentId) : null}
-                      />
-                    }
-                  />
+                  {canRetryMarking(row, checked[studentId] ?? null) && (
+                    <RetryMarking state={retrying[studentId]} onRetry={() => retry(studentId)}
+                      onShow={() => showNewMark(studentId)} />
+                  )}
+                  {luna ? (
+                    <LunaScript
+                      luna={luna}
+                      pickedMark={pickedMark}
+                      pickStatus={picks[studentId]?.status ?? null}
+                      onPick={mark => pick(studentId, luna, result.engine?.level ?? null, mark)}
+                      tab={lunaTabs[studentId] ?? 'strengths'}
+                      onTab={next => setLunaTabs(prev => ({ ...prev, [studentId]: next }))}
+                      threadComments={threadComments}
+                      studentText={studentText}
+                      evidenceResult={evidenceResult}
+                      quoteFeedback={quoteFeedback}
+                      adjustTo={adjustTo}
+                    />
+                  ) : (
+                    <FeedbackScript
+                      text={studentText}
+                      evidenceResult={evidenceResult}
+                      quoteFeedback={quoteFeedback}
+                      overview={
+                        <FeedbackOverall
+                          result={result}
+                          view={view}
+                          offTaskFeedback={row.finalResult?.markingRoute === 'holistic_off_task' ? {
+                            reason: row.result.answerRelevanceReason || levelSummary,
+                            nextStep: row.result.actionableSteps?.[0] ?? '',
+                          } : null}
+                          adjustTo={adjustTo}
+                        />
+                      }
+                    />
+                  )}
                 </FeedbackRow>
               )
             })}

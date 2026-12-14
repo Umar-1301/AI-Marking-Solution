@@ -2,10 +2,10 @@
 // and attempt budgets. The post-OCR slot limit is per teacher.
 export const MARKING_MAX_CONCURRENT = 5
 export const MARKING_MAX_ATTEMPTS = 3
-export const MARKING_LEASE_SECONDS = 5 * 60
-export const MARKING_TIMEOUT_MS = 5 * 60 * 1000
+export const MARKING_LEASE_SECONDS = 15 * 60
+export const MARKING_TIMEOUT_MS = 15 * 60 * 1000
 export const MARKING_HEARTBEAT_MS = 30 * 1000
-export const MARKING_LOCK_RENEWAL_MS = 15 * 60 * 1000
+export const MARKING_LOCK_RENEWAL_MS = 25 * 60 * 1000
 export const MARKING_RECOVERY_RESEND_SECONDS = 60
 
 function positiveInteger(name, fallback) {
@@ -34,10 +34,11 @@ export const MODEL_MARKING_RECEIVER_CONCURRENCY = positiveInteger(
 )
 export const MARKING_BATCH_TIMEOUT_MS = positiveInteger('MARKING_BATCH_TIMEOUT_MS', 15 * 60 * 1000)
 
-// The new post-OCR queue has its own three-try budget and five-minute attempt.
+// The new post-OCR queue has its own three-try budget and fifteen-minute
+// attempt: long enough for the Luna pipeline (spec 2026-12-11).
 export const MODEL_MARKING_MAX_ATTEMPTS = 3
-export const MODEL_MARKING_LEASE_SECONDS = 5 * 60
-export const MODEL_MARKING_TIMEOUT_MS = 5 * 60 * 1000
+export const MODEL_MARKING_LEASE_SECONDS = 15 * 60
+export const MODEL_MARKING_TIMEOUT_MS = 15 * 60 * 1000
 export const MODEL_MARKING_HEARTBEAT_MS = 30 * 1000
 export const MODEL_MARKING_RECOVERY_SCAN_MS = 60 * 1000
 export const MODEL_MARKING_RECOVERY_RESEND_SECONDS = 60
@@ -46,5 +47,7 @@ export const MODEL_MARKING_RECOVERY_RESEND_SECONDS = 60
 export const MODEL_MARKING_PUBLISHED_RECHECK_SECONDS =
     /UseDevelopmentEmulator=true/i.test(process.env.AZURE_SERVICEBUS_CONNECTION_STRING ?? '')
         ? 45 * 60 : 24 * 60 * 60
-// Includes a possible capacity wait before the five-minute model attempt.
-export const MODEL_MARKING_LOCK_RENEWAL_MS = 11 * 60 * 1000
+// How long a message may wait for a free per-teacher slot before its attempt starts.
+export const MODEL_MARKING_CAPACITY_WAIT_MS = 5 * 60 * 1000
+// Five-minute capacity wait + fifteen-minute attempt + one minute margin.
+export const MODEL_MARKING_LOCK_RENEWAL_MS = 21 * 60 * 1000
