@@ -131,6 +131,9 @@ router.put('/:lessonId/review/:studentId', async (req, res, next) => {
             engine,
             ...input,
         })
+        if (saved.busy) {
+            return res.status(409).json({ error: 'This essay is being marked again. Try again when it has finished.' })
+        }
         if (saved.locked) return res.status(409).json({ error: 'A blind check cannot be changed once saved' })
 
         // Re-read so a blind check now returns the revealed suggestion.

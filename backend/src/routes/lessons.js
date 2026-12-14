@@ -9,14 +9,11 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import config from '../config/index.js'
 import { lessonDb, lessonUploadDb, markingDb, markingJobDb, classDb, reviewDb } from '../db/index.js'
-import {
-    checkSummary,
-    checkedMarks,
-    chooseBlind,
-    levelsFor,
-    selectedQuestionExtraction,
-    wrongQuestionNotes,
-} from '../services/reviewService.js'
+import { resultsReview } from '../services/resultsReview.js'
+import { classFeedbackRoute } from './classFeedback.js'
+import { pickMarkRoute } from './pickMark.js'
+import { retryMarkingRoute } from './retryMarking.js'
+import { teacherJobError } from '../services/jobErrors.js'
 import { teacherFacingEnvelope, teacherFacingResult } from '../services/teacherFacing.js'
 import { makeFileSecurity, validateFilename } from '../middleware/fileSecurity.js'
 import { makeValidateFile } from '../middleware/validateFile.js'
@@ -416,21 +413,11 @@ router.get('/:lessonId/results', async (req, res, next) => {
         // is shown, and a blind-check essay is left out until the teacher has
         // reviewed it, so its mark can't be seen here first. checks says which
         // essays still need the teacher's eye, and why (reviewService.checkReasons).
-        let reviewAvailable = false
-        let blindPending = []
-        let checks = null
-        let checked = {}
-        if (config.TEACHER_REVIEW_ENABLED) {
-            const ocrRow = await lessonDb.getOcrText(lessonId, req.user.id)
-            const levels = ocrRow ? levelsFor(selectedQuestionExtraction(ocrRow)) : null
-            reviewAvailable = Boolean(levels)
-            if (reviewAvailable) await reviewDb.ensureBlindPicks(lessonId, req.user.id, chooseBlind)
-            const reviewRows = await reviewDb.listResults(lessonId, req.user.id)
-            blindPending = reviewRows.filter(r => r.blind_pick && !r.review_id).map(r => r.student_id)
-            checks = { ...checkSummary(reviewRows), wrongQuestion: wrongQuestionNotes(reviewRows) }
-            // The teacher's own level and mark, shown instead of the suggestion.
-            checked = checkedMarks(reviewRows, levels)
-        }
+        // The teacher's own marks (checked) are returned with review on or off.
+        const { reviewAvailable, blindPending, checks, checked } = await resultsReview(
+            { lessonDb, reviewDb, reviewEnabled: () => config.TEACHER_REVIEW_ENABLED },
+            lessonId, req.user.id,
+        )
         const results = rows
             .filter(r => !blindPending.includes(r.student_id))
             .map(r => ({
@@ -449,6 +436,27 @@ router.get('/:lessonId/results', async (req, res, next) => {
         next(err)
     }
 })
+
+// A cached, class-wide teaching takeaway. It reads stored marks and feedback
+// on the server; the browser cannot supply or alter the source material.
+// See routes/classFeedback.js.
+router.post('/:lessonId/class-feedback', classFeedbackRoute({
+    lessonDb, markingDb,
+    blindPending: async (lessonId, teacherId) => (
+        await resultsReview(
+            { lessonDb, reviewDb, reviewEnabled: () => config.TEACHER_REVIEW_ENABLED },
+            lessonId, teacherId,
+        )
+    ).blindPending,
+}))
+
+// PUT /lessons/:lessonId/results/:studentId/mark -- see routes/pickMark.js.
+router.put('/:lessonId/results/:studentId/mark',
+    pickMarkRoute({ lessonDb, reviewDb, reviewEnabled: () => config.TEACHER_REVIEW_ENABLED }))
+
+// POST /lessons/:lessonId/results/:studentId/retry -- see routes/retryMarking.js.
+router.post('/:lessonId/results/:studentId/retry',
+    retryMarkingRoute({ lessonDb, markingJobDb, sendStudentMarkingRequest }))
 
 // GET /lessons/:lessonId/result_presence/:studentId — true/false check for
 // whether a marking result already exists for this student in this lesson.
@@ -486,7 +494,7 @@ router.get('/:lessonId/job-status', async (req, res, next) => {
                 status: job.status,
                 attemptCount: job.attempt_count,
                 markingAttemptCount: job.marking_attempt_count,
-                error: job.status === 'failed' ? job.error_message : null,
+                error: job.status === 'failed' ? teacherJobError(job.error_message) : null,
                 queuedAt: job.queued_at,
                 processingAt: job.processing_at,
                 markingAt: job.marking_at,

@@ -154,6 +154,7 @@ const SQL_LESSON_SESSION_SELECT = `
            COALESCE(uploads.upload_count, 0) AS upload_count,
            COALESCE(jobs.job_count, 0) AS submitted_count,
            COALESCE(jobs.complete_count, 0) AS complete_count,
+           COALESCE(jobs.active_count, 0) AS active_count,
            CASE
              WHEN l.session_submitted_at IS NULL THEN N'upload_needed'
              WHEN COALESCE(jobs.failed_count, 0) > 0 THEN N'needs_attention'
@@ -224,6 +225,11 @@ const SQL_LESSON_SCHEME_FOR_REUSE = `
     WHERE l.id = @lessonId AND c.teacher_id = @teacherId
 `
 
+// A class feedback generation still marked "generating" after this long has
+// lost its backend replica: the backend waits at most 65 seconds for the AI
+// service (services/classFeedback.js), so the next request may take it over.
+export const CLASS_FEEDBACK_STALE_SECONDS = 90
+
 export const lessonDb = {
     listLessons: async (teacherId, e = pool) =>
         (await exec(e, SQL_LIST_LESSONS, [
@@ -235,6 +241,81 @@ export const lessonDb = {
             intParam('lessonId', lessonId),
             intParam('teacherId', teacherId),
         ])).recordset[0],
+
+    // Class feedback (routes/classFeedback.js): the cached takeaway with the
+    // marks it was written for (class_feedback_hash), and any generation in
+    // progress or failed, with the marks it is for (class_feedback_pending_hash).
+    getClassFeedback: async (lessonId, teacherId, e = pool) =>
+        (await exec(e, `
+            SELECT l.class_feedback_hash, l.class_feedback_text,
+                   l.class_feedback_status, l.class_feedback_pending_hash
+            FROM dbo.lessons AS l
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset[0],
+
+    // Starts a generation for these marks unless one is already running for
+    // them, or already failed for them and this isn't a retry, or they're
+    // already cached and this isn't a retry. One conditional UPDATE under an
+    // update lock, so of two tabs or two backend replicas only one wins. A
+    // "generating" older than CLASS_FEEDBACK_STALE_SECONDS (longer than the
+    // backend ever waits for the AI service) is taken over: its replica
+    // stopped. -> true when this request should call the model.
+    claimClassFeedback: async (lessonId, teacherId, hash, retry, e = pool) =>
+        (await exec(e, `
+            UPDATE l SET class_feedback_status = N'generating',
+                         class_feedback_pending_hash = @hash,
+                         class_feedback_status_at = SYSUTCDATETIME()
+            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+              AND (@retry = 1 OR l.class_feedback_hash IS NULL OR l.class_feedback_hash <> @hash
+                   OR l.class_feedback_text IS NULL)
+              AND (l.class_feedback_status IS NULL
+                   OR l.class_feedback_pending_hash IS NULL
+                   OR l.class_feedback_pending_hash <> @hash
+                   OR (l.class_feedback_status = N'generating'
+                       AND l.class_feedback_status_at < DATEADD(SECOND, -@staleSeconds, SYSUTCDATETIME()))
+                   OR (l.class_feedback_status = N'failed' AND @retry = 1))
+        `, [
+            intParam('lessonId', lessonId), intParam('teacherId', teacherId),
+            textParam('hash', 64, hash), intParam('retry', retry ? 1 : 0),
+            intParam('staleSeconds', CLASS_FEEDBACK_STALE_SECONDS),
+        ])).rowsAffected[0] === 1,
+
+    // Saves the takeaway only if this generation still holds the claim:
+    // marks that changed meanwhile, or a takeover, mean a newer one owns it.
+    saveClassFeedback: async (lessonId, teacherId, hash, summary, e = pool) =>
+        (await exec(e, `
+            UPDATE l SET class_feedback_hash = @hash,
+                         class_feedback_text = @summary,
+                         class_feedback_at = SYSUTCDATETIME(),
+                         class_feedback_status = NULL,
+                         class_feedback_pending_hash = NULL,
+                         class_feedback_status_at = NULL
+            FROM dbo.lessons AS l
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+              AND l.class_feedback_status = N'generating' AND l.class_feedback_pending_hash = @hash
+        `, [
+            intParam('lessonId', lessonId), intParam('teacherId', teacherId),
+            textParam('hash', 64, hash), textParam('summary', 350, summary),
+        ])).rowsAffected[0] === 1,
+
+    // Records a failed generation for these marks, under the same condition.
+    // Until a retry or a change of marks, checks are answered "failed" rather
+    // than calling the model again.
+    failClassFeedback: async (lessonId, teacherId, hash, e = pool) =>
+        (await exec(e, `
+            UPDATE l SET class_feedback_status = N'failed',
+                         class_feedback_status_at = SYSUTCDATETIME()
+            FROM dbo.lessons AS l
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+              AND l.class_feedback_status = N'generating' AND l.class_feedback_pending_hash = @hash
+        `, [
+            intParam('lessonId', lessonId), intParam('teacherId', teacherId), textParam('hash', 64, hash),
+        ])).rowsAffected[0] === 1,
 
     findClass: async (classId, teacherId, e = pool) =>
         (await exec(e, SQL_LESSON_CLASS_CHECK, [
@@ -286,6 +367,39 @@ export const lessonDb = {
         }
         const jobs = await markingJobDb.createQueuedBulk(teacherId, lessonId, studentIds, transaction)
         return { jobs, created: true }
+    }),
+
+    // Queue one marking job for an essay whose final marking was unavailable
+    // (routes/retryMarking.js). The lesson row is locked through the
+    // teacher's class, as in submitUploads, so two requests can't both queue.
+    // refusalFor(row) -> reason or null decides eligibility from the saved
+    // result, its review, its upload and its latest job.
+    // -> { notFound } | { refusal } | { jobId }
+    queueMarkingRetry: async (lessonId, teacherId, studentId, refusalFor) => inTransaction(async transaction => {
+        const lesson = (await exec(transaction, `
+            SELECT l.id
+            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+            JOIN dbo.classes AS c ON c.id = l.class_id
+            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+        `, [intParam('lessonId', lessonId), intParam('teacherId', teacherId)])).recordset[0]
+        if (!lesson) return { notFound: true }
+
+        const row = (await exec(transaction, `
+            SELECT mr.final_result, r.id AS review_id, u.blob_name,
+                   (SELECT TOP (1) j.status FROM dbo.marking_jobs AS j
+                    WHERE j.lesson_id = mr.lesson_id AND j.student_id = mr.student_id
+                    ORDER BY j.queued_at DESC, j.job_id DESC) AS latest_status
+            FROM dbo.marking_results AS mr
+            LEFT JOIN dbo.mark_reviews AS r ON r.marking_result_id = mr.id
+            LEFT JOIN dbo.lesson_uploads AS u ON u.lesson_id = mr.lesson_id AND u.student_id = mr.student_id
+            WHERE mr.lesson_id = @lessonId AND mr.student_id = @studentId
+        `, [intParam('lessonId', lessonId), intParam('studentId', studentId)])).recordset[0]
+        if (!row) return { notFound: true }
+
+        const refusal = refusalFor(row)
+        if (refusal) return { refusal }
+        const { job_id: jobId } = await markingJobDb.createQueued(teacherId, lessonId, studentId, transaction)
+        return { jobId }
     }),
 
     getOcrText: async (lessonId, teacherId, e = pool) =>
@@ -523,6 +637,9 @@ export const markingDb = {
     // Transaction: upsert a student's mark — delete any previous result for
     // this student/lesson pair (re-marking replaces, it doesn't accumulate),
     // then insert the new file, OCR, and grade rows in FK order.
+    // Called only by the local Luna batch (scripts/run-luna-batch.mjs), so it
+    // writes general_marking, a local-only column (db:migrate:general-marking);
+    // the workers save live results through workers/SQL.
     markStudent: async (
         studentId,
         lessonId,
@@ -531,7 +648,8 @@ export const markingDb = {
         ocrText,
         gradeJson,
         aggregationResultJson = null,
-        finalResultJson = null
+        finalResultJson = null,
+        generalMarkingJson = null
     ) =>
         inTransaction(async (transaction) => {
             const existing = (await exec(transaction, `
@@ -589,7 +707,8 @@ export const markingDb = {
                     ocr_id,
                     student_grade,
                     aggregation_result,
-                    final_result
+                    final_result,
+                    general_marking
                 )
                 VALUES (
                     @lessonId,
@@ -597,7 +716,8 @@ export const markingDb = {
                     @ocrId,
                     @grade,
                     @aggregationResult,
-                    @finalResult
+                    @finalResult,
+                    @generalMarking
                 )
             `, [
                 intParam('lessonId', lessonId),
@@ -606,6 +726,7 @@ export const markingDb = {
                 textParam('grade', sql.MAX, gradeJson),
                 nullableTextParam('aggregationResult', sql.MAX, aggregationResultJson),
                 nullableTextParam('finalResult', sql.MAX, finalResultJson),
+                nullableTextParam('generalMarking', sql.MAX, generalMarkingJson),
             ])
         }),
 
@@ -1362,8 +1483,24 @@ export const reviewDb = {
     // Insert or update the review of one marking result. A blind review is
     // locked once saved: editing it after the suggestion was revealed would
     // make it no longer blind. Returns { locked: true } in that case.
+    // Returns { busy: true } while the essay is being marked again: the
+    // re-mark replaces the result and would detach this review. The lesson
+    // row is locked first, as queueMarkingRetry locks it, so a retry can't
+    // start between this check and the save.
     saveReview: async (review) =>
         inTransaction(async (transaction) => {
+            await exec(transaction, `
+                SELECT l.id FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK) WHERE l.id = @lessonId
+            `, [intParam('lessonId', review.lessonId)])
+            const latestJob = (await exec(transaction, `
+                SELECT TOP (1) j.status FROM dbo.marking_jobs AS j
+                WHERE j.lesson_id = @lessonId AND j.student_id = @studentId
+                ORDER BY j.queued_at DESC, j.job_id DESC
+            `, [intParam('lessonId', review.lessonId), intParam('studentId', review.studentId)])).recordset[0]
+            if (['queued', 'processing', 'marking_queued', 'marking'].includes(latestJob?.status)) {
+                return { busy: true }
+            }
+
             const existing = (await exec(transaction, `
                 SELECT id, review_mode
                 FROM dbo.mark_reviews WITH (UPDLOCK, HOLDLOCK)

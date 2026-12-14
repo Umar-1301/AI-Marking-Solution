@@ -138,7 +138,14 @@ export function sanitizeAIResult(raw) {
     }
 
     const aggregation = sanitizeAggregation(raw.aggregation)
-    const finalResult = sanitizeFinalResult(raw.final_result)
+    // Luna improvement positions are counted on the AI service's text; the
+    // stored text (studentOcrText) is trimmed, so they shift back by whatever
+    // the trim removes at the start.
+    const rawOcrText = String(raw.student_ocr_text ?? '')
+    const finalResult = sanitizeFinalResult(raw.final_result, {
+        studentText: studentOcrText,
+        offset: -(rawOcrText.length - rawOcrText.trimStart().length),
+    })
 
     return {
         score,

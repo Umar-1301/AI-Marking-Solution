@@ -6579,6 +6579,159 @@ body::after {
   gap: 12px;
 }
 
+/* Compact class summary, built from the same visible results as the rows. */
+.class-feedback {
+  margin-bottom: 20px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--card);
+}
+
+.class-feedback-header,
+.class-feedback-card-header,
+.class-feedback-skill-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.class-feedback-header { margin-bottom: 18px; }
+
+.class-feedback-eyebrow {
+  margin-bottom: 3px;
+  color: var(--accent-2);
+  font-size: 0.67rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.class-feedback-header h3 {
+  color: var(--text-primary);
+  font-family: 'Fraunces', Georgia, serif;
+  font-size: 1.2rem;
+  font-weight: 600;
+}
+
+.class-feedback-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  color: var(--text-secondary);
+  font-size: 0.77rem;
+}
+
+.class-feedback-stats strong {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.class-feedback-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.class-feedback-card {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+}
+
+.class-feedback-card-header h4 {
+  color: var(--text-primary);
+  font-size: 0.9rem;
+  font-weight: 650;
+}
+
+.class-feedback-card-header > span {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.class-feedback-description {
+  min-height: 2.7em;
+  margin: 6px 0 16px;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
+
+.class-feedback-bars { list-style: none; }
+
+.class-feedback-bars { display: grid; gap: 10px; }
+
+.class-feedback-bar-row {
+  display: grid;
+  grid-template-columns: 70px minmax(0, 1fr) 24px;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.75rem;
+}
+
+.class-feedback-bar-label { color: var(--text-secondary); }
+
+.class-feedback-track {
+  display: block;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 99px;
+  background: var(--card-raised);
+}
+
+.class-feedback-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent-2);
+}
+
+.class-feedback-bar-count {
+  color: var(--text-primary);
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.class-feedback-card--insight {
+  display: flex;
+  flex-direction: column;
+}
+
+.class-feedback-insight {
+  margin: auto 0;
+  padding: 14px 0 14px 16px;
+  border-left: 3px solid var(--accent-2);
+  color: var(--text-primary);
+  font-family: 'Fraunces', Georgia, serif;
+  font-size: 1.05rem;
+  line-height: 1.48;
+}
+
+.class-feedback-insight-retry button {
+  margin-top: 10px;
+  border: 1px solid var(--border-hover);
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: var(--card);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.class-feedback-empty {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+
 /* Class-wide: one slim line above the list. */
 .feedback-banner {
   margin-bottom: 16px;
@@ -7159,6 +7312,13 @@ body::after {
 }
 
 @media (max-width: 900px) {
+  .class-feedback-grid { grid-template-columns: 1fr; }
+
+  .class-feedback-header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
   .feedback-topbar {
     grid-template-columns: auto 1fr;
   }
@@ -7225,3 +7385,153 @@ body::after {
   }
 }
 
+
+/* ── Luna rows on the Feedback page ───────────────────────────────────────
+   Additions use the page's "how to improve" colour (the accent) with an
+   underline; removed words are struck through and muted. */
+.feedback-row-range {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--text-muted);
+  text-align: right;
+}
+
+.luna-overview { margin-bottom: 16px; }
+
+.luna-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.luna-pick {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 64px;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.luna-pick:hover:not(:disabled) { border-color: var(--border-hover); }
+
+.luna-pick[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.luna-pick:disabled { cursor: progress; }
+
+.luna-pick:focus-visible,
+.luna-view-tab:focus-visible {
+  outline: 2px solid var(--accent-light);
+  outline-offset: 2px;
+}
+
+.luna-pick-mark { font-size: 1.05rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.luna-pick-level { font-size: 0.75rem; color: var(--text-muted); }
+.luna-pick-status { min-width: 4em; font-size: 0.8rem; color: var(--text-muted); }
+
+.luna-why .annotated-section-label { margin-bottom: 6px; }
+
+.luna-skill-comments {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  list-style: none;
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+}
+
+.luna-skill-comments strong { margin-right: 4px; font-weight: 600; color: var(--text-primary); }
+
+.luna-views { display: flex; gap: 8px; margin: 4px 0 16px; }
+
+.luna-view-tab {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.9rem;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.luna-view-tab[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.luna-card-skills,
+.luna-change-skills {
+  margin: 6px 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.luna-add {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  text-decoration-line: underline;
+  text-decoration-color: var(--accent-light);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+}
+
+.luna-cut { color: var(--text-muted); text-decoration: line-through; }
+.luna-cut + .luna-add { margin-left: 0.25em; }
+
+.luna-change-number {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.4em;
+  height: 1.4em;
+  margin: 0 2px 0 4px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent-light);
+  color: var(--bg);
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: super;
+}
+
+.luna-change-summary { margin-bottom: 12px; font-size: 0.85rem; color: var(--text-secondary); }
+.luna-change-card { cursor: default; border-left-color: var(--accent-light); }
+.luna-change-diff { overflow-wrap: anywhere; line-height: 1.6; }
+
+.luna-change-kept,
+.luna-change-why { margin-top: 6px; font-size: 0.85rem; color: var(--text-secondary); }
+
+.luna-note { margin: 8px 0 16px; }
+
+/* Retry under an "Earlier mark" notice (components/RetryMarking.jsx). */
+.feedback-retry { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 4px 0 14px; }
+.feedback-retry-btn { background: none; font-family: inherit; cursor: pointer; }
+.feedback-retry-btn:disabled { cursor: default; opacity: 0.6; }
+.feedback-retry-btn:disabled:hover { background: none; }
+.feedback-retry-status { font-size: 0.85rem; color: var(--text-secondary); }
+
+@media (prefers-reduced-motion: reduce) {
+  .luna-pick,
+  .luna-view-tab { transition: none; }
+}

@@ -116,6 +116,29 @@ export function outcomeFor(engine, input) {
     return sameLevel && sameMark ? 'confirmed' : 'changed'
 }
 
+// The Luna range saved for this essay, or null if it isn't a complete Luna
+// result. Read from the stored (worker-sanitised) final result, never from
+// the browser.
+export function lunaRangeOf(row) {
+    const final = parseJson(row.final_result)
+    const luna = final?.status === 'complete' && final.markingRoute === 'luna' ? final.luna : null
+    return luna && Number.isInteger(luna.lowMark) && Number.isInteger(luna.highMark)
+        ? { low: luna.lowMark, high: luna.highMark }
+        : null
+}
+
+// A mark picked from the Luna range -> the review input saved for it. The
+// level is the band of the lesson's question that holds the mark.
+export function parsePick(body, range, levels) {
+    const mark = body?.mark
+    if (!Number.isInteger(mark) || mark < range.low || mark > range.high) {
+        throw new ReviewInputError(`Choose a mark from ${range.low} to ${range.high}`)
+    }
+    const band = levels.find(item => mark >= item.min && mark <= item.max)
+    if (!band) throw new ReviewInputError('That mark is in no level')
+    return { teacherLevel: band.level, teacherMark: mark, reasonCodes: [], secondsSpent: null }
+}
+
 // 2-3 blind checks per class, once there are enough essays to pick from.
 export function blindPickCount(markedCount) {
     if (markedCount < 5) return 0

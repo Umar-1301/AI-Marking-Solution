@@ -6,7 +6,7 @@ import { useId } from 'react'
 // Opening it shows the essay and next steps (children). tags: short status
 // labels such as "Needs your check"; they're text, not links, since the row
 // is a button.
-function FeedbackRow({ name, why = [], view, couldBe = null, tags = [], open, onToggle, children }) {
+function FeedbackRow({ name, why = [], view, couldBe = null, tags = [], range = null, open, onToggle, children }) {
   const bodyId = useId()
 
   return (
@@ -49,6 +49,7 @@ function FeedbackRow({ name, why = [], view, couldBe = null, tags = [], open, on
           <span className={`feedback-row-score feedback-tone--${view.tone}`}>
             {view.scoreText}
             <span className="feedback-row-max"> / {view.maxScore}</span>
+            {range && <span className="feedback-row-range">range {range}</span>}
           </span>
           <svg className="feedback-row-chevron" viewBox="0 0 24 24" aria-hidden="true">
             <polyline points="6 9 12 15 18 9" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />

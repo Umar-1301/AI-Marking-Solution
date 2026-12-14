@@ -19,6 +19,7 @@ import {
 import { prepareCameraUpload, prepareStudentUpload, readSavedWork, sourceForAddedPage } from '../utils/studentPhotoPdf'
 import MobileCamera from '../components/MobileCamera'
 import useCompactView from '../hooks/useCompactView'
+import { uploadPageRedirect } from '../utils/sessionRoutes'
 
 const CIRCUMFERENCE = 2 * Math.PI * 26
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'processing', 'marking_queued', 'marking'])
@@ -277,12 +278,9 @@ function StudentMarking() {
 
     getLesson(lessonId)
       .then(currentLesson => {
-        if (!isCompact && currentLesson.session_status === 'feedback_ready') {
-          navigate(`/marking-sessions/${lessonId}`, { replace: true })
-          return null
-        }
-        if (!currentLesson.question_confirmed && !currentLesson.session_submitted_at) {
-          navigate(`/select-question/${lessonId}`, { replace: true })
+        const redirect = uploadPageRedirect(lessonId, currentLesson)
+        if (redirect) {
+          navigate(redirect, { replace: true })
           return null
         }
         setLesson(currentLesson)
@@ -294,7 +292,7 @@ function StudentMarking() {
     getLessonScheme(lessonId)
       .then(setSchemeData)
       .catch(err => setSchemeError(err.message))
-  }, [lessonId, navigate, isCompact])
+  }, [lessonId, navigate])
 
   // Restore completed results through the existing presence check and restore
   // any persisted asynchronous job state through the new job table. An active

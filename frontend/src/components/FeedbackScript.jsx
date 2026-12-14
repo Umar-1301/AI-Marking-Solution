@@ -24,7 +24,7 @@ function scrollBehaviour() {
 // and one card per quote. A card has two sections, what already works
 // (tick) and how to improve (orange line), matching the page's key; see
 // utils/feedbackParts.js for how they're drawn from the quote feedback.
-function FeedbackScript({ text, evidenceResult, quoteFeedback, overview }) {
+function FeedbackScript({ text, evidenceResult, quoteFeedback, overview, cardLabel = null }) {
   const { steps, segments, numberFor } = useMemo(() => {
     const { cards, segments } = buildEvidenceSegments(
       text,
@@ -142,6 +142,7 @@ function FeedbackScript({ text, evidenceResult, quoteFeedback, overview }) {
                     >
                       {numberFor(card.id)}
                     </button>
+                    {cardLabel?.(card) && <p className="luna-card-skills">{cardLabel(card)}</p>}
                     {works && (
                       <p className="feedback-step-line">
                         <WorksMark />
