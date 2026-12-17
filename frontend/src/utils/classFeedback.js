@@ -1,6 +1,19 @@
 import { feedbackResult } from './feedbackResult.js'
 import { levelOf, lunaView } from './lunaView.js'
 import { scoreView } from './scoreView.js'
+import { wordDiff } from './wordDiff.js'
+
+// The class points (backend services/classFeedback.js) as the panel draws
+// them: each example as a word diff, the same orange additions and green
+// corrections as the improvements tab (null when a point has no example), and
+// its linked questions in order.
+export function classPointsView(points) {
+  return (Array.isArray(points) ? points : []).map(point => ({
+    ...point,
+    questions: Array.isArray(point.questions) ? point.questions : [],
+    diff: point.example ? wordDiff(point.example.original, point.example.improved) : null,
+  }))
+}
 
 const SCORE_BANDS = ['0–24%', '25–49%', '50–74%', '75–100%']
 

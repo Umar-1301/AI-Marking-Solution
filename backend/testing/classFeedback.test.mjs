@@ -7,8 +7,8 @@ process.env.EMAIL_PEPPER ??= 'test-pepper'
 process.env.SQL_SERVER ??= 'localhost'
 process.env.SQL_DATABASE ??= 'test'
 
-const { classFeedbackSource, classFeedbackHash, classFeedbackText, runClassFeedback } =
-  await import('../src/services/classFeedback.js')
+const { classFeedbackSource, classFeedbackHash, classFeedbackText, classFeedbackPoints, storedPoints,
+        runClassFeedback } = await import('../src/services/classFeedback.js')
 const { classFeedbackRoute, makeClassFeedbackRoute } = await import('../src/routes/classFeedback.js')
 
 const ocr = {
@@ -20,18 +20,59 @@ const ocr = {
   confirmed_question_text: 'How successfully is fear created?',
 }
 
-const marked = (studentId, feedback) => ({
-  student_id: studentId,
-  student_grade: JSON.stringify({ score: 5, maxScore: 15, summary: 'A basic comment.' }),
-  final_result: JSON.stringify({ status: 'complete',
-    result: { score: 5, maxScore: 15 },
-    threadComments: [{ label: 'Judgement', comment: feedback }],
-  }),
-})
+// Made-up essays, not real student work. A stored Luna result whose middle
+// mark (6) is in Level 2, with improvements to Level 3 and, for the range's
+// other level, to Level 4.
+const change = (original, improved, threadKeys = ['a'], reason = 'Develops the point.') =>
+  ({ start: 0, end: original.length, original, improved, threadKeys, reason })
 
-const ROWS = [marked(1, 'Limited judgement.'), marked(2, 'Judgements lack depth.')]
-const HASH = classFeedbackHash(classFeedbackSource(ocr, ROWS))
-const SUMMARY = 'Limited judgement holds many answers back.'
+function luna(studentId, changes, overrides = {}) {
+  return {
+    student_id: studentId,
+    student_grade: JSON.stringify({ score: 6, maxScore: 15 }),
+    final_result: JSON.stringify({
+      status: 'complete', markingRoute: 'luna', result: { score: 6, maxScore: 15 },
+      luna: {
+        lowMark: 5, midMark: 6, highMark: 7, maxMark: 15,
+        markOptions: [{ mark: 5, level: 2 }, { mark: 6, level: 2 }, { mark: 7, level: 3 }],
+        skills: [{ key: 'a', label: 'Analysis' }, { key: 'b', label: 'Judgement' }],
+        improvements: { status: 'complete', targets: [
+          { fromLevel: 2, toLevel: 3, marks: '5–6', status: 'complete', dropped: 0, changes },
+          { fromLevel: 3, toLevel: 4, marks: '7', status: 'complete', dropped: 0,
+            changes: [change('Level 3 text.', 'Level 4 text.')] },
+        ] },
+      },
+      ...overrides,
+    }),
+  }
+}
+
+const ROWS = [
+  luna(2, [change('It is scary.', 'It is scary because he is alone.')]),
+  luna(1, [change('The verb tilted shows danger.', 'The verb tilted shows danger, as if the boat could capsize.'),
+           change('He is sad.', 'He is sad, which shows his helplessness.', ['a', 'b'], 'Adds a judgement.')]),
+]
+const SOURCE = classFeedbackSource(ocr, ROWS)
+const HASH = classFeedbackHash(SOURCE)
+
+// Two or three questions that build on each other, about the students' writing.
+const QUESTIONS = [
+  'What does your quotation actually show?',
+  'Which word in it does the most work, and why?',
+  'How does that link back to your argument?',
+]
+// What the AI service returns: references to the essays and changes it was sent.
+const RAW = [{
+  title: "Points aren't developed",
+  essay_ids: ['e1', 'e2'], example_change_id: 'c1', questions: QUESTIONS,
+}]
+const POINT = {
+  title: "Points aren't developed",
+  count: 2,
+  example: { original: 'The verb tilted shows danger.',
+             improved: 'The verb tilted shows danger, as if the boat could capsize.' },
+  questions: QUESTIONS,
+}
 
 function reply() {
   return {
@@ -47,10 +88,10 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 // A lesson ready for class feedback. The fake lesson row behaves like the
 // claim, save and fail statements in lessonDb (checked against SQL Server
 // separately). generate is called through `answer`.
-function lesson({ answer = async () => SUMMARY, row = {} } = {}) {
+function lesson({ answer = async () => RAW, row = {}, rows = ROWS } = {}) {
   const state = { class_feedback_hash: null, class_feedback_text: null,
     class_feedback_status: null, class_feedback_pending_hash: null, ...row }
-  const calls = { found: 0, generated: 0, saved: [], failed: [] }
+  const calls = { found: 0, generated: 0, saved: [], failed: [], sources: [] }
   const lessonDb = {
     findLesson: async () => { calls.found += 1; return { active_count: 0, session_status: 'feedback_ready' } },
     getOcrText: async () => ocr,
@@ -63,11 +104,11 @@ function lesson({ answer = async () => SUMMARY, row = {} } = {}) {
       Object.assign(state, { class_feedback_status: 'generating', class_feedback_pending_hash: hash })
       return true
     },
-    saveClassFeedback: async (_lesson, _teacher, hash, summary) => {
+    saveClassFeedback: async (_lesson, _teacher, hash, points) => {
       if (state.class_feedback_status !== 'generating' || state.class_feedback_pending_hash !== hash) return false
-      Object.assign(state, { class_feedback_hash: hash, class_feedback_text: summary,
+      Object.assign(state, { class_feedback_hash: hash, class_feedback_text: points,
         class_feedback_status: null, class_feedback_pending_hash: null })
-      calls.saved.push(summary)
+      calls.saved.push(points)
       return true
     },
     failClassFeedback: async (_lesson, _teacher, hash) => {
@@ -81,8 +122,8 @@ function lesson({ answer = async () => SUMMARY, row = {} } = {}) {
     state, calls,
     deps: {
       lessonDb,
-      markingDb: { getResults: async () => ROWS },
-      generate: async source => { calls.generated += 1; return answer(source) },
+      markingDb: { getResults: async () => rows },
+      generate: async source => { calls.generated += 1; calls.sources.push(source); return answer(source) },
     },
   }
 }
@@ -98,17 +139,102 @@ async function post(deps, ...bodyArg) {
   return res
 }
 
-test('source contains the question, scheme and anonymous per-script feedback', () => {
-  const source = classFeedbackSource(ocr, [
-    marked(1, 'Judgement is limited.'), marked(2, 'Judgement needs more depth.'),
+test('the source is each essay\'s improvements to the band above its middle mark, anonymous', () => {
+  assert.equal(SOURCE.question, 'How successfully is fear created?')
+  assert.match(SOURCE.scheme, /Judgements about the text/)
+  // Ordered by student, numbered e1, e2 and c1, c2, c3 across the class.
+  assert.deepEqual(SOURCE.essays, [
+    { id: 'e1', from_level: 2, to_level: 3, changes: [
+      { id: 'c1', original: 'The verb tilted shows danger.',
+        improved: 'The verb tilted shows danger, as if the boat could capsize.',
+        skills: ['Analysis'], reason: 'Develops the point.' },
+      { id: 'c2', original: 'He is sad.', improved: 'He is sad, which shows his helplessness.',
+        skills: ['Analysis', 'Judgement'], reason: 'Adds a judgement.' },
+    ] },
+    { id: 'e2', from_level: 2, to_level: 3, changes: [
+      { id: 'c3', original: 'It is scary.', improved: 'It is scary because he is alone.',
+        skills: ['Analysis'], reason: 'Develops the point.' },
+    ] },
   ])
-  assert.equal(source.question, 'How successfully is fear created?')
-  assert.match(source.scheme, /Judgements about the text/)
-  assert.equal(source.scripts.length, 2)
-  assert.deepEqual(source.scripts[0].skill_feedback,
-    [{ skill: 'Judgement', feedback: 'Judgement is limited.' }])
-  assert.ok(!JSON.stringify(source).includes('student_id'))
+  assert.ok(!JSON.stringify(SOURCE).includes('student_id'))
+  assert.ok(!JSON.stringify(SOURCE).includes('Level 4 text'))
+})
+
+test('the same class gives the same hash whatever order the database returns it in', () => {
+  assert.equal(classFeedbackHash(classFeedbackSource(ocr, [...ROWS].reverse())), HASH)
   assert.equal(HASH.length, 64)
+})
+
+test('essays without usable improvements are left out', () => {
+  const left = [
+    { student_id: 3, student_grade: '{}', final_result: JSON.stringify({ status: 'complete', result: {} }) },
+    luna(4, [], {}),
+    luna(5, [change('a', 'b')], { status: 'failed' }),
+    { ...luna(6, [change('a', 'b')]), final_result: JSON.stringify({
+      ...JSON.parse(luna(6, [change('a', 'b')]).final_result),
+      luna: { ...JSON.parse(luna(6, [change('a', 'b')]).final_result).luna, improvements: { status: 'failed' } } }) },
+  ]
+  assert.deepEqual(classFeedbackSource(ocr, left).essays, [])
+})
+
+test('points are checked against the source, counted and given their example in code', () => {
+  assert.deepEqual(classFeedbackPoints(RAW, SOURCE), [POINT])
+  const [point] = classFeedbackPoints([{ ...RAW[0], essay_ids: ['e1', 'e1', 'e9', 'e2'], example_change_id: 'c3' }], SOURCE)
+  assert.equal(point.count, 2)
+  assert.deepEqual(point.example, { original: 'It is scary.', improved: 'It is scary because he is alone.' })
+})
+
+test('a point needs two real essays, real text and a question; an example from elsewhere is left off', () => {
+  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], essay_ids: ['e1', 'e9'] }], SOURCE), [])
+  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], title: 'x'.repeat(61) }], SOURCE), [])
+  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], title: 'It matches ao4-3a.' }], SOURCE), [])
+  assert.equal(classFeedbackPoints([{ ...RAW[0], example_change_id: 'c99' }], SOURCE)[0].example, null)
+  assert.equal(classFeedbackPoints([{ ...RAW[0], essay_ids: ['e2', 'e1'], example_change_id: 'c2' }], SOURCE)[0]
+    .example.original, 'He is sad.')
+  assert.equal(classFeedbackPoints(Array(5).fill(RAW[0]), SOURCE).length, 3)
+  assert.deepEqual(classFeedbackPoints('not a list', SOURCE), [])
+})
+
+test('a point needs two or three questions that are questions; a fourth is cut', () => {
+  for (const questions of [QUESTIONS.slice(0, 1), ['Think harder.', QUESTIONS[1]], [QUESTIONS[0], `${'x'.repeat(160)}?`],
+    [QUESTIONS[0], ''], 'What now?', undefined, [QUESTIONS[0], 7]]) {
+    assert.deepEqual(classFeedbackPoints([{ ...RAW[0], questions }], SOURCE), [], JSON.stringify(questions))
+  }
+  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], questions: QUESTIONS.slice(0, 2) }], SOURCE)[0].questions,
+    QUESTIONS.slice(0, 2))
+  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], questions: [...QUESTIONS, 'And then?'] }], SOURCE)[0].questions,
+    QUESTIONS)
+})
+
+test('the model\'s wording is cleaned; the example is the students\' own words, never sentence-filtered', () => {
+  const [point] = classFeedbackPoints([{ ...RAW[0],
+    title: '<b>Points</b> stop\u0007 short',
+    questions: ['What could you add after each point? It matches ao4-3a.', QUESTIONS[1]] }], SOURCE)
+  assert.equal(point.title, 'Points stop short')
+  assert.deepEqual(point.questions, ['What could you add after each point?', QUESTIONS[1]])
+  assert.equal(point.example.improved, 'The verb tilted shows danger, as if the boat could capsize.')
+})
+
+test('stored points are read back checked and cleaned; anything else is nothing', () => {
+  assert.deepEqual(storedPoints(JSON.stringify([POINT])), [POINT])
+  assert.deepEqual(storedPoints(JSON.stringify([{ ...POINT, title: '<i>Points</i> stop short' }]))[0].title,
+    'Points stop short')
+  const singleQuestion = { title: POINT.title, count: 2, example: null, question: 'Why?' }
+  for (const bad of ['Limited judgement holds the class back.', '{}', '[{"title":1}]', null,
+    JSON.stringify([singleQuestion])]) {
+    assert.deepEqual(storedPoints(bad), [], String(bad))
+  }
+})
+
+test('points saved by an earlier version of class feedback regenerate: the version is in the cache key', async () => {
+  // The hash as it was before versions: the source alone.
+  const { createHash } = await import('node:crypto')
+  const unversioned = createHash('sha256').update(JSON.stringify(SOURCE)).digest('hex')
+  assert.notEqual(HASH, unversioned)
+  const { deps, calls } = lesson({ row: { class_feedback_hash: unversioned,
+    class_feedback_text: JSON.stringify([{ ...POINT, questions: undefined, question: 'Why?' }]) } })
+  assert.deepEqual((await post(deps)).body, { status: 'preparing' })
+  assert.equal(calls.generated, 1)
 })
 
 test('waits for active marking or a blind check before generating', async () => {
@@ -121,33 +247,40 @@ test('waits for active marking or a blind check before generating', async () => 
   assert.equal(calls.generated, 0)
 })
 
+test('fewer than two essays with improvements is insufficient', async () => {
+  const { deps, calls } = lesson({ rows: ROWS.slice(0, 1) })
+  assert.deepEqual((await post(deps)).body, { status: 'insufficient' })
+  assert.equal(calls.generated, 0)
+})
+
 test('the first request starts generation in the background and answers preparing at once', async () => {
   let finish
   const { deps, calls } = lesson({ answer: () => new Promise(resolve => { finish = resolve }) })
   assert.deepEqual((await post(deps)).body, { status: 'preparing' })
-  assert.equal(calls.generated, 1)
+  assert.deepEqual(calls.sources, [SOURCE])
 
   // Asking again while it runs neither waits nor starts another call.
   assert.deepEqual((await post(deps)).body, { status: 'preparing' })
   assert.equal(calls.generated, 1)
 
-  finish(SUMMARY)
+  finish(RAW)
   await settle()
-  assert.deepEqual((await post(deps)).body, { status: 'complete', summary: SUMMARY, analyzedCount: 2 })
-  assert.deepEqual(calls.saved, [SUMMARY])
+  assert.deepEqual((await post(deps)).body, { status: 'complete', points: [POINT], analyzedCount: 2 })
+  assert.deepEqual(calls.saved.map(saved => JSON.parse(saved)), [[POINT]])
   assert.equal(calls.generated, 1)
 })
 
-test('a cached takeaway for these marks is returned without a model call, even on a retry', async () => {
-  const { deps, calls } = lesson({ row: { class_feedback_hash: HASH, class_feedback_text: SUMMARY } })
+test('cached points for these marks are returned without a model call, even on a retry', async () => {
+  const { deps, calls } = lesson({ row: { class_feedback_hash: HASH, class_feedback_text: JSON.stringify([POINT]) } })
   for (const body of [{}, { retry: true }]) {
-    assert.deepEqual((await post(deps, body)).body, { status: 'complete', summary: SUMMARY, analyzedCount: 2 })
+    assert.deepEqual((await post(deps, body)).body, { status: 'complete', points: [POINT], analyzedCount: 2 })
   }
   assert.equal(calls.generated, 0)
 })
 
-test('changed marks start a new generation', async () => {
-  const { deps, calls } = lesson({ row: { class_feedback_hash: 'a'.repeat(64), class_feedback_text: SUMMARY } })
+test('changed marks start a new generation; an old one-sentence cache is never shown', async () => {
+  const { deps, calls } = lesson({ row: { class_feedback_hash: 'a'.repeat(64),
+    class_feedback_text: 'Limited judgement holds the class back.' } })
   assert.deepEqual((await post(deps)).body, { status: 'preparing' })
   assert.equal(calls.generated, 1)
 })
@@ -156,7 +289,7 @@ test('a failed generation is answered failed, without calling again, until the t
   let fail = true
   const { deps, calls } = lesson({ answer: async () => {
     if (fail) throw new Error('AI class feedback returned HTTP 502')
-    return SUMMARY
+    return RAW
   } })
   assert.deepEqual((await post(deps)).body, { status: 'preparing' })
   await settle()
@@ -168,20 +301,11 @@ test('a failed generation is answered failed, without calling again, until the t
   assert.deepEqual((await post(deps, { retry: true })).body, { status: 'preparing' })
   await settle()
   assert.equal(calls.generated, 2)
-  assert.deepEqual((await post(deps)).body, { status: 'complete', summary: SUMMARY, analyzedCount: 2 })
+  assert.deepEqual((await post(deps)).body, { status: 'complete', points: [POINT], analyzedCount: 2 })
 })
 
-test('the takeaway is cleaned before it is saved or shown', async () => {
-  const { deps, calls } = lesson({ answer: async () =>
-    '<b>Limited</b> judgement\u0007 holds the class back. It matches ao4-3a.' })
-  await post(deps)
-  await settle()
-  assert.equal((await post(deps)).body.summary, 'Limited judgement holds the class back.')
-  assert.deepEqual(calls.saved, ['Limited judgement holds the class back.'])
-})
-
-test('a takeaway with nothing usable left counts as failed and is not saved', async () => {
-  const { deps, calls } = lesson({ answer: async () => 'It matches ao4-2a.' })
+test('points with nothing usable left count as failed and are not saved', async () => {
+  const { deps, calls } = lesson({ answer: async () => [{ ...RAW[0], essay_ids: ['e1'] }] })
   await post(deps)
   await settle()
   assert.deepEqual((await post(deps)).body, { status: 'failed' })
@@ -189,13 +313,8 @@ test('a takeaway with nothing usable left counts as failed and is not saved', as
   assert.deepEqual(calls.failed, [HASH])
 })
 
-test('a cached takeaway is cleaned on the way out; one with nothing usable left can be retried', async () => {
-  const { deps, calls } = lesson({ row: { class_feedback_hash: HASH,
-    class_feedback_text: '<i>Judgement</i> holds the class back.' } })
-  assert.equal((await post(deps)).body.summary, 'Judgement holds the class back.')
-  assert.equal(calls.generated, 0)
-
-  const unusable = lesson({ row: { class_feedback_hash: HASH, class_feedback_text: 'It matches ao4-2a.' } })
+test('a cached value with nothing usable left can be retried', async () => {
+  const unusable = lesson({ row: { class_feedback_hash: HASH, class_feedback_text: 'not json' } })
   assert.deepEqual((await post(unusable.deps)).body, { status: 'failed' })
   assert.deepEqual((await post(unusable.deps, { retry: true })).body, { status: 'preparing' })
   assert.equal(unusable.calls.generated, 1)
@@ -206,8 +325,8 @@ test('a background failure that cannot even be recorded never escapes as an unha
     saveClassFeedback: async () => { throw new Error('SQL down') },
     failClassFeedback: async () => { throw new Error('SQL down') },
   }
-  await runClassFeedback({ lessonDb, generate: async () => SUMMARY }, 4, 7, HASH, {})
-  await runClassFeedback({ lessonDb, generate: async () => { throw new Error('HTTP 502') } }, 4, 7, HASH, {})
+  await runClassFeedback({ lessonDb, generate: async () => RAW }, 4, 7, HASH, SOURCE)
+  await runClassFeedback({ lessonDb, generate: async () => { throw new Error('HTTP 502') } }, 4, 7, HASH, SOURCE)
 })
 
 test('a request without a JSON object body, or with anything but retry, is refused before anything is read', async () => {
@@ -235,10 +354,10 @@ test('the mounted route runs inputSecurity before the handler', async () => {
 })
 
 test('classFeedbackText strips tags and control characters and drops internal sentences', () => {
-  assert.equal(classFeedbackText('  Students <script>x</script>describe\u0000 fear. '), 'Students xdescribe fear.')
-  assert.equal(classFeedbackText('Students describe fear. The specialist agreed.'), 'Students describe fear.')
-  assert.equal(classFeedbackText('Reaching Level 3 needs developed judgement.'),
+  assert.equal(classFeedbackText('  Students <script>x</script>describe\u0000 fear. ', 200), 'Students xdescribe fear.')
+  assert.equal(classFeedbackText('Students describe fear. The specialist agreed.', 200), 'Students describe fear.')
+  assert.equal(classFeedbackText('Reaching Level 3 needs developed judgement.', 200),
     'Reaching Level 3 needs developed judgement.')
-  assert.equal(classFeedbackText(undefined), '')
-  assert.equal(classFeedbackText('x'.repeat(351)), '')
+  assert.equal(classFeedbackText(undefined, 200), '')
+  assert.equal(classFeedbackText('x'.repeat(61), 60), '')
 })

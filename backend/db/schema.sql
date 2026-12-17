@@ -105,7 +105,7 @@ BEGIN
         mark_scheme_mime_type NVARCHAR(100) NOT NULL,
         mark_scheme_ocr       INT           NULL,
         class_feedback_hash   NVARCHAR(64)  NULL,
-        class_feedback_text   NVARCHAR(350) NULL,
+        class_feedback_text   NVARCHAR(MAX) NULL,
         class_feedback_at     DATETIME2(3)  NULL,
         class_feedback_status NVARCHAR(16)  NULL,
         class_feedback_pending_hash NVARCHAR(64) NULL,
@@ -119,8 +119,13 @@ GO
 IF COL_LENGTH(N'dbo.lessons', N'class_feedback_hash') IS NULL
     ALTER TABLE dbo.lessons ADD class_feedback_hash NVARCHAR(64) NULL;
 GO
+-- class_feedback_text holds up to three class points as JSON
+-- (services/classFeedback.js); it was NVARCHAR(350) when it held one sentence.
 IF COL_LENGTH(N'dbo.lessons', N'class_feedback_text') IS NULL
-    ALTER TABLE dbo.lessons ADD class_feedback_text NVARCHAR(350) NULL;
+    ALTER TABLE dbo.lessons ADD class_feedback_text NVARCHAR(MAX) NULL;
+GO
+IF COL_LENGTH(N'dbo.lessons', N'class_feedback_text') <> -1
+    ALTER TABLE dbo.lessons ALTER COLUMN class_feedback_text NVARCHAR(MAX) NULL;
 GO
 IF COL_LENGTH(N'dbo.lessons', N'class_feedback_at') IS NULL
     ALTER TABLE dbo.lessons ADD class_feedback_at DATETIME2(3) NULL;

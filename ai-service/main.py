@@ -84,20 +84,22 @@ app = FastAPI(lifespan=lifespan)
 class ClassFeedbackInput(BaseModel):
     question: str
     scheme: str
-    scripts: list[dict]
+    # Each essay's improvements to the band above, as e1, e2, ... with their
+    # changes c1, c2, ... (backend/src/services/classFeedback.js).
+    essays: list[dict]
 
 
 @app.post("/class-feedback")
 async def class_feedback(request: ClassFeedbackInput):
     try:
-        summary = await run_in_threadpool(
-            generate_class_feedback, request.question, request.scheme, request.scripts
+        points = await run_in_threadpool(
+            generate_class_feedback, request.question, request.scheme, request.essays
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail="Class feedback generation failed") from exc
-    return {"summary": summary}
+    return {"points": points}
 
 
 # ── POST /ocr ─────────────────────────────────────────────────────────────────

@@ -226,9 +226,9 @@ const SQL_LESSON_SCHEME_FOR_REUSE = `
 `
 
 // A class feedback generation still marked "generating" after this long has
-// lost its backend replica: the backend waits at most 65 seconds for the AI
+// lost its backend replica: the backend waits at most 120 seconds for the AI
 // service (services/classFeedback.js), so the next request may take it over.
-export const CLASS_FEEDBACK_STALE_SECONDS = 90
+export const CLASS_FEEDBACK_STALE_SECONDS = 150
 
 export const lessonDb = {
     listLessons: async (teacherId, e = pool) =>
@@ -283,12 +283,13 @@ export const lessonDb = {
             intParam('staleSeconds', CLASS_FEEDBACK_STALE_SECONDS),
         ])).rowsAffected[0] === 1,
 
-    // Saves the takeaway only if this generation still holds the claim:
-    // marks that changed meanwhile, or a takeover, mean a newer one owns it.
-    saveClassFeedback: async (lessonId, teacherId, hash, summary, e = pool) =>
+    // Saves the points (JSON, services/classFeedback.js) only if this
+    // generation still holds the claim: marks that changed meanwhile, or a
+    // takeover, mean a newer one owns it.
+    saveClassFeedback: async (lessonId, teacherId, hash, pointsJson, e = pool) =>
         (await exec(e, `
             UPDATE l SET class_feedback_hash = @hash,
-                         class_feedback_text = @summary,
+                         class_feedback_text = @points,
                          class_feedback_at = SYSUTCDATETIME(),
                          class_feedback_status = NULL,
                          class_feedback_pending_hash = NULL,
@@ -299,7 +300,7 @@ export const lessonDb = {
               AND l.class_feedback_status = N'generating' AND l.class_feedback_pending_hash = @hash
         `, [
             intParam('lessonId', lessonId), intParam('teacherId', teacherId),
-            textParam('hash', 64, hash), textParam('summary', 350, summary),
+            textParam('hash', 64, hash), textParam('points', sql.MAX, pointsJson),
         ])).rowsAffected[0] === 1,
 
     // Records a failed generation for these marks, under the same condition.

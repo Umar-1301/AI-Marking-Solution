@@ -1,7 +1,29 @@
 // Run with: node --test frontend/testing/classFeedback.test.mjs
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { CLASS_FEEDBACK_CHECK_MS, classFeedbackCheckDelay, classFeedbackSummary } from '../src/utils/classFeedback.js'
+import {
+  CLASS_FEEDBACK_CHECK_MS, classFeedbackCheckDelay, classFeedbackSummary, classPointsView,
+} from '../src/utils/classFeedback.js'
+
+// Made-up wording, not real student work.
+test('each class point carries its example as a word diff, drawn like the improvements tab', () => {
+  const [point, plain] = classPointsView([
+    { title: "Points aren't developed", count: 18,
+      example: { original: 'The verb tilted shows danger.', improved: 'The verb tilted shows danger, as if the boat could capsize.' },
+      questions: ['What does your quotation show?', 'Which word does the most work?'] },
+    { title: 'Quotes', count: 2, example: null },
+  ])
+  assert.equal(point.title, "Points aren't developed")
+  assert.deepEqual(point.questions, ['What does your quotation show?', 'Which word does the most work?'])
+  assert.deepEqual(plain.questions, [])
+  assert.deepEqual(point.diff, [
+    { type: 'same', text: 'The verb tilted shows danger' },
+    { type: 'add', text: ', as if the boat could capsize' },
+    { type: 'same', text: '.' },
+  ])
+  assert.equal(plain.diff, null)
+  assert.deepEqual(classPointsView(undefined), [])
+})
 
 test('the panel asks again only while the takeaway is being prepared', () => {
   assert.equal(CLASS_FEEDBACK_CHECK_MS, 4000)

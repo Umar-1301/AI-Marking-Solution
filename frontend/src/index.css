@@ -6628,10 +6628,36 @@ body::after {
   font-variant-numeric: tabular-nums;
 }
 
-.class-feedback-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+/* One row of cards that scrolls sideways and snaps to each card: the compact
+   marks card, then point cards wide enough that the first is fully in view
+   beside it with the start of the next showing, which invites a scroll. */
+.class-feedback-strip {
+  position: relative;
+  display: flex;
   gap: 12px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  padding-bottom: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-hover) transparent;
+}
+
+.class-feedback-strip > .class-feedback-card {
+  flex: 0 0 300px;
+  scroll-snap-align: start;
+}
+
+/* The row's width less the marks card (300px), two gaps (12px each) and
+   72px of the next point card. */
+.class-feedback-strip > .class-feedback-card--point {
+  flex-basis: max(360px, calc(100% - 396px));
+}
+
+.class-feedback-strip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 12px;
 }
 
 .class-feedback-card {
@@ -6699,19 +6725,71 @@ body::after {
   text-align: right;
 }
 
-.class-feedback-card--insight {
-  display: flex;
-  flex-direction: column;
+/* A class point card: the point and how many essays, then its example change
+   (orange and green as in the improvements tab) beside the question to ask
+   the class. Side by side in the wide card, so it stays short. */
+.class-feedback-card--point .class-feedback-card-header { margin-top: 2px; }
+
+.class-feedback-card--point .class-feedback-card-header h4 {
+  min-width: 0;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
 }
 
-.class-feedback-insight {
-  margin: auto 0;
-  padding: 14px 0 14px 16px;
-  border-left: 3px solid var(--accent-2);
+.class-feedback-point-body {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 16px;
+  margin-top: 10px;
+}
+
+.class-feedback-point-example {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--card-raised);
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.class-feedback-point-question {
+  padding-left: 16px;
+  border-left: 1px solid var(--border);
   color: var(--text-primary);
-  font-family: 'Fraunces', Georgia, serif;
-  font-size: 1.05rem;
-  line-height: 1.48;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+/* The linked questions, numbered in the order to ask them. */
+.class-feedback-point-questions {
+  display: grid;
+  gap: 6px;
+  margin: 2px 0 0;
+  padding-left: 1.3em;
+  list-style: decimal;
+}
+
+.class-feedback-point-questions li::marker {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* No example: the question takes the whole width. */
+.class-feedback-point-question:only-child {
+  grid-column: 1 / -1;
+  padding: 0;
+  border: 0;
+}
+
+.class-feedback-point-label {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--text-muted);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .class-feedback-insight-retry button {
@@ -7312,7 +7390,18 @@ body::after {
 }
 
 @media (max-width: 900px) {
-  .class-feedback-grid { grid-template-columns: 1fr; }
+  /* Narrow screens: one card at a time with the next one peeking in, and the
+     example above the question in each point card. */
+  .class-feedback-strip > .class-feedback-card,
+  .class-feedback-strip > .class-feedback-card--point { flex-basis: 85%; }
+
+  .class-feedback-point-body { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+
+  .class-feedback-point-question {
+    padding: 10px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
 
   .class-feedback-header {
     align-items: flex-start;
