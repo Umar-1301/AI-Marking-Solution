@@ -242,10 +242,15 @@ function placedChanges(text, target, threads, threadIndex) {
         })
 }
 
-function renderDiff(diff) {
+// As the Feedback page draws it (frontend LunaImprovements.jsx): a "fix"
+// (spelling, punctuation, capital letter, common mix-up) is green and dotted,
+// apart from additions.
+export function renderDiff(diff) {
     return diff.map(op => op.type === 'same' ? escapeHtml(op.text)
         : op.type === 'cut' ? `<del class="cut">${escapeHtml(op.text)}</del>`
-            : `<ins class="add">${escapeHtml(op.text)}</ins>`).join('')
+            : op.type === 'add' ? `<ins class="add">${escapeHtml(op.text)}</ins>`
+                : (op.from ? `<del class="cut">${escapeHtml(op.from)}</del>` : '')
+                    + (op.to ? `<ins class="fix">${escapeHtml(op.to)}</ins>` : '')).join('')
 }
 
 function renderChangedEssay(studentIndex, level, text, changes) {
@@ -530,6 +535,8 @@ body { margin: 0; background: var(--bg); color: var(--text-primary); font-family
 .add { padding: 1px 0 3px; border-radius: 3px; text-decoration: none; color: var(--text-primary); background-color: var(--tint); background-image: var(--stripe); background-size: 100% 2px; background-position: 0 100%; background-repeat: no-repeat; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .cut { color: var(--text-muted); text-decoration: line-through; text-decoration-color: rgba(255, 255, 255, 0.45); }
 .cut + .add { margin-left: 0.25em; }
+.fix { color: var(--text-primary); text-decoration: underline dotted rgba(52, 211, 153, 0.95); text-decoration-thickness: 2px; text-underline-offset: 4px; background: rgba(52, 211, 153, 0.12); }
+.cut + .fix { margin-left: 0.15em; }
 .change-summary { margin: -4px 0 12px; font-size: 0.72rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .change-diff { margin: 2px 0 0; overflow-wrap: anywhere; font-family: 'Fraunces', Georgia, serif; font-size: 0.9rem; line-height: 1.55; color: var(--text-secondary); }
 .change-kept { margin: 4px 0 0; font-size: 0.7rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }

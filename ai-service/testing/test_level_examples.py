@@ -286,12 +286,25 @@ class RealQuoteFeedbackTests(unittest.TestCase):
 class StrengthsOnlyTests(unittest.TestCase):
     def test_the_strengths_prompt_is_the_live_one_without_its_improvement_instructions(self):
         prompt = feedback.STRENGTHS_SYSTEM_PROMPT
-        self.assertIn("summary: exactly one concise sentence saying what works well", prompt)
+        self.assertIn("summary: exactly one concise sentence, addressed to the student", prompt)
         self.assertIn("identify one specific thing the student's response does well", prompt)
         self.assertIn("Also return exactly one thread_comment", prompt)
         self.assertIn("Also return level_summary", prompt)
         for improvement in ("how to improve", "next_level", "explanation:", "develop their response"):
             self.assertNotIn(improvement, prompt)
+
+    def test_what_works_is_written_to_the_student_in_plain_words(self):
+        # The cards are read by the student: "You show...", never "The
+        # response shows...", and not in the mark scheme's examiner wording.
+        prompt = " ".join(feedback.STRENGTHS_SYSTEM_PROMPT.split())  # line breaks aside
+        self.assertIn('Write each summary to the student, as "you"', prompt)
+        self.assertIn('Never refer to "the response", "the student", "the essay" or "the answer"', prompt)
+        self.assertIn("do not copy their phrasing", prompt)
+
+    def test_the_specialist_prompt_keeps_its_own_wording(self):
+        prompt = " ".join(feedback.SYSTEM_PROMPT.split())
+        self.assertNotIn('Write each summary to the student, as "you"', prompt)
+        self.assertIn("summary: exactly one concise sentence saying what works well", prompt)
 
     def call(self, summary):
         parsed = feedback.QuoteStrengthsRangeResult(

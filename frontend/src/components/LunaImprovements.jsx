@@ -4,13 +4,23 @@ import { skillNames } from '../utils/lunaView'
 import { percentKept } from '../utils/wordDiff'
 
 // Kept words plain, new words underlined (<ins>), removed words struck
-// through (<del>): a shape difference as well as a colour one.
+// through (<del>): a shape difference as well as a colour one. Corrections
+// of the student's own words (utils/wordDiff.js "fix": spelling,
+// punctuation, capital letters, common mix-ups) are green with a dotted
+// underline; everything added or reworded to improve the answer is orange
+// with a solid one.
 function DiffText({ diff }) {
-  return diff.map((op, index) => op.type === 'same'
-    ? <Fragment key={index}>{op.text}</Fragment>
-    : op.type === 'cut'
-      ? <del key={index} className="luna-cut">{op.text}</del>
-      : <ins key={index} className="luna-add">{op.text}</ins>)
+  return diff.map((op, index) => {
+    if (op.type === 'same') return <Fragment key={index}>{op.text}</Fragment>
+    if (op.type === 'cut') return <del key={index} className="luna-cut">{op.text}</del>
+    if (op.type === 'add') return <ins key={index} className="luna-add">{op.text}</ins>
+    return (
+      <Fragment key={index}>
+        {op.from && <del className="luna-cut">{op.from}</del>}
+        {op.to && <ins className="luna-fix">{op.to}</ins>}
+      </Fragment>
+    )
+  })
 }
 
 // The essay with one level's improvements applied as additions, numbered in

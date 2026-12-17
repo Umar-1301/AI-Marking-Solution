@@ -7495,8 +7495,22 @@ body::after {
   text-underline-offset: 4px;
 }
 
+/* A spelling, punctuation, capital-letter or mix-up correction: green with a
+   dotted underline, so it reads apart from an orange addition (solid
+   underline) without relying on colour alone. */
+.luna-fix {
+  background: var(--success-bg);
+  color: var(--text-primary);
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--success);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+}
+
 .luna-cut { color: var(--text-muted); text-decoration: line-through; }
 .luna-cut + .luna-add { margin-left: 0.25em; }
+.luna-cut + .luna-fix { margin-left: 0.15em; }
 
 .luna-change-number {
   display: inline-flex;

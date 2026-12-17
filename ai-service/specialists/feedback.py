@@ -79,8 +79,17 @@ different spans of the same passage. Read every facet supplied for that passage
 and synthesise them into one natural sentence for what works. Do not list the
 facets or join separate judgements into a run-on sentence.
 
+Write each summary to the student, as "you": say what they did in this
+quotation and why it works, for example "You pick out the word 'whispered' to
+show the character is scared of being heard." Never refer to "the response",
+"the student", "the essay" or "the answer". Use plain words a 15-year-old
+would use, not the mark scheme's: avoid examiner terms such as "effectively",
+"valid", "straightforward", "relevant" or "comments on". The observations and
+descriptors are written for examiners; do not copy their phrasing.
+
 For each evidence_id return:
-- summary: exactly one concise sentence saying what works well.
+- summary: exactly one concise sentence, addressed to the student, saying what
+  they did well.
 
 """
 

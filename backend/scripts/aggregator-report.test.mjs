@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-    essaySegments, locateQuotes, renderAggregatorReport, threadsFromExtraction,
+    essaySegments, locateQuotes, renderAggregatorReport, renderDiff, threadsFromExtraction, wordDiff,
 } from './aggregator-report.mjs'
+
+test('the report draws a spelling correction apart from an addition, escaped', () => {
+    assert.equal(renderDiff(wordDiff('he was extremly <b>scared', 'he is extremely <b>scared')),
+        'he <del class="cut">was</del><ins class="add">is</ins> '
+        + '<del class="cut">extremly</del><ins class="fix">extremely</ins> &lt;b&gt;scared')
+    assert.equal(renderDiff(wordDiff('In the extract the writer', 'In the extract, the writer')),
+        'In the extract<ins class="fix">,</ins> the writer')
+})
 
 const threads = [
     { id: 'ao4-thread-a', key: 'a', description: 'Ideas and themes' },
