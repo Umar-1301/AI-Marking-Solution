@@ -1,11 +1,12 @@
 // POST /lessons/:lessonId/class-feedback -- up to three cached, class-wide
 // points of improvement, built on the server from the improvements stored
-// for each Luna-marked essay (services/classFeedback.js).
+// for each Luna-marked essay, and a sentence on each skill of the mark
+// scheme, strongest for the class first (services/classFeedback.js).
 //
 // The route never waits for the model. It answers at once with one of:
 //   waiting      marking or blind checks are still running
 //   insufficient fewer than two essays have improvements to compare
-//   complete     the cached points for the current marks, with analyzedCount
+//   complete     the cached points and skills for the current marks, with analyzedCount
 //   preparing    a generation for the current marks is running; ask again
 //   failed       the generation for the current marks failed
 // A generation starts only when this request wins lessonDb.claimClassFeedback
@@ -20,7 +21,7 @@
 // (backend/testing/classFeedback.test.mjs).
 import { inputSecurity } from '../middleware/inputSecurity.js'
 import {
-    classFeedbackHash, classFeedbackSource, requestClassFeedback, runClassFeedback, storedPoints,
+    classFeedbackHash, classFeedbackSource, requestClassFeedback, runClassFeedback, storedFeedback,
 } from '../services/classFeedback.js'
 
 // {} or { retry: true }; nothing else.
@@ -30,10 +31,11 @@ function validBody(body) {
     return keys.every(key => key === 'retry') && (!('retry' in body) || typeof body.retry === 'boolean')
 }
 
-// The points in `state` if they were written for these marks, checked and
-// cleaned again on the way out; [] if none are usable.
+// The points and skills in `state` if they were written for these marks,
+// checked and cleaned again on the way out; no points if none are usable.
 function cachedFor(state, hash) {
-    return state?.class_feedback_hash === hash ? storedPoints(state.class_feedback_text) : []
+    return state?.class_feedback_hash === hash
+        ? storedFeedback(state.class_feedback_text) : { points: [], skills: [] }
 }
 
 export function makeClassFeedbackRoute({ lessonDb, markingDb, blindPending = async () => [],
@@ -65,11 +67,11 @@ export function makeClassFeedbackRoute({ lessonDb, markingDb, blindPending = asy
             const source = classFeedbackSource(ocrRow, rows)
             if (!source || source.essays.length < 2) return res.json({ status: 'insufficient' })
             const hash = classFeedbackHash(source)
-            const complete = points => res.json({ status: 'complete', points,
-                                                  analyzedCount: source.essays.length })
+            const complete = ({ points, skills }) => res.json({ status: 'complete', points, skills,
+                                                                analyzedCount: source.essays.length })
 
             const cached = cachedFor(await lessonDb.getClassFeedback(lessonId, teacherId), hash)
-            if (cached.length > 0) return complete(cached)
+            if (cached.points.length > 0) return complete(cached)
 
             if (await lessonDb.claimClassFeedback(lessonId, teacherId, hash, req.body.retry === true)) {
                 // Not awaited: runClassFeedback never rejects, and the
@@ -81,7 +83,7 @@ export function makeClassFeedbackRoute({ lessonDb, markingDb, blindPending = asy
             // Not ours to start: read where it stands now.
             const state = await lessonDb.getClassFeedback(lessonId, teacherId)
             const ready = cachedFor(state, hash)
-            if (ready.length > 0) return complete(ready)
+            if (ready.points.length > 0) return complete(ready)
             if (state?.class_feedback_status === 'generating' && state.class_feedback_pending_hash === hash) {
                 return res.json({ status: 'preparing' })
             }

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
 import DiffText from './DiffText'
 import { getClassFeedback } from '../services/api'
-import { classFeedbackCheckDelay, classFeedbackSummary, classPointsView } from '../utils/classFeedback'
+import {
+  classFeedbackCheckDelay, classFeedbackSummary, classPointsView, classSkillsList,
+} from '../utils/classFeedback'
 
 const studentsText = count => `${count} ${count === 1 ? 'student' : 'students'}`
 
@@ -11,6 +13,8 @@ function ClassFeedbackOverview({ lessonId, results, checked, checkCount, blindPe
   const markScale = Math.max(1, ...distribution.bars.map(bar => bar.count))
   const [insight, setInsight] = useState({ status: 'preparing' })
   const points = useMemo(() => classPointsView(insight.points), [insight.points])
+  const skills = useMemo(() => classSkillsList(insight.skills), [insight.skills])
+  const ready = results.length >= 2 && insight.status === 'complete'
   // Bumped by Try again; its first request asks the backend to start again.
   const [attempt, setAttempt] = useState({ count: 0, retry: false })
 
@@ -53,9 +57,10 @@ function ClassFeedbackOverview({ lessonId, results, checked, checkCount, blindPe
         </div>
       </div>
 
-      {/* One row of cards that scrolls sideways: the marks chart, then one
-          card per class point (or one card saying where they stand). Focusable
-          so the row can be scrolled from the keyboard. */}
+      {/* One row of cards that scrolls sideways: the marks chart, the skills
+          strongest to weakest (when class feedback has them), then one card
+          per class point (or one card saying where they stand). Focusable so
+          the row can be scrolled from the keyboard. */}
       <div className="class-feedback-strip" role="region" aria-label="Class overview cards" tabIndex={0}>
         <section className="class-feedback-card" aria-labelledby="class-marks-title">
           <div className="class-feedback-card-header">
@@ -82,7 +87,28 @@ function ClassFeedbackOverview({ lessonId, results, checked, checkCount, blindPe
           ) : <p className="class-feedback-empty">No numeric marks are available yet.</p>}
         </section>
 
-        {results.length >= 2 && insight.status === 'complete' ? points.map((point, index) => (
+        {/* The mark scheme's skills, strongest for the class first (ranked on
+            the server from each essay's strongest and weakest skill), each
+            with one sentence on how the class does in it. No numbers. */}
+        {ready && skills.length > 0 && (
+          <section className="class-feedback-card class-feedback-skills" aria-labelledby="class-skills-title">
+            <div className="class-feedback-card-header">
+              <h4 id="class-skills-title">Skills, strongest to weakest</h4>
+            </div>
+            <p className="class-feedback-point-label">Strongest</p>
+            <ol className="class-feedback-skills-list">
+              {skills.map(skill => (
+                <li key={skill.key}>
+                  <span className="class-feedback-skills-name">{skill.label}</span>
+                  <span className="class-feedback-skills-summary">{skill.summary}</span>
+                </li>
+              ))}
+            </ol>
+            <p className="class-feedback-point-label">Weakest</p>
+          </section>
+        )}
+
+        {ready ? points.map((point, index) => (
           // Short for the teacher: the point and how many essays show it,
           // then its example beside the questions to ask the class, in order.
           <section key={point.title} className="class-feedback-card class-feedback-card--point"

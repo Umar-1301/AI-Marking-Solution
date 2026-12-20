@@ -7,8 +7,8 @@ process.env.EMAIL_PEPPER ??= 'test-pepper'
 process.env.SQL_SERVER ??= 'localhost'
 process.env.SQL_DATABASE ??= 'test'
 
-const { classFeedbackSource, classFeedbackHash, classFeedbackText, classFeedbackPoints, storedPoints,
-        runClassFeedback } = await import('../src/services/classFeedback.js')
+const { classFeedbackSource, classFeedbackHash, classFeedbackText, classFeedbackPoints, classFeedbackSkills,
+        storedFeedback, runClassFeedback } = await import('../src/services/classFeedback.js')
 const { classFeedbackRoute, makeClassFeedbackRoute } = await import('../src/routes/classFeedback.js')
 
 const ocr = {
@@ -22,7 +22,8 @@ const ocr = {
 
 // Made-up essays, not real student work. A stored Luna result whose middle
 // mark (6) is in Level 2, with improvements to Level 3 and, for the range's
-// other level, to Level 4.
+// other level, to Level 4, and a comment on each skill: Analysis its
+// strongest, Judgement its weakest.
 const change = (original, improved, threadKeys = ['a'], reason = 'Develops the point.') =>
   ({ start: 0, end: original.length, original, improved, threadKeys, reason })
 
@@ -36,12 +37,17 @@ function luna(studentId, changes, overrides = {}) {
         lowMark: 5, midMark: 6, highMark: 7, maxMark: 15,
         markOptions: [{ mark: 5, level: 2 }, { mark: 6, level: 2 }, { mark: 7, level: 3 }],
         skills: [{ key: 'a', label: 'Analysis' }, { key: 'b', label: 'Judgement' }],
+        quoteSkills: [],
         improvements: { status: 'complete', targets: [
           { fromLevel: 2, toLevel: 3, marks: '5–6', status: 'complete', dropped: 0, changes },
           { fromLevel: 3, toLevel: 4, marks: '7', status: 'complete', dropped: 0,
             changes: [change('Level 3 text.', 'Level 4 text.')] },
         ] },
       },
+      threadComments: [
+        { threadKey: 'a', label: 'Analysis', relativePosition: 'strongest', comment: 'Explains effects clearly.' },
+        { threadKey: 'b', label: 'Judgement', relativePosition: 'weakest', comment: 'Judgements are brief.' },
+      ],
       ...overrides,
     }),
   }
@@ -61,11 +67,17 @@ const QUESTIONS = [
   'Which word in it does the most work, and why?',
   'How does that link back to your argument?',
 ]
-// What the AI service returns: references to the essays and changes it was sent.
-const RAW = [{
+// What the AI service returns: references to the essays and changes it was
+// sent, and a sentence for each skill.
+const RAW_POINTS = [{
   title: "Points aren't developed",
   essay_ids: ['e1', 'e2'], example_change_id: 'c1', questions: QUESTIONS,
 }]
+const RAW_SKILLS = [
+  { key: 'b', summary: 'Judgements are stated rather than argued.' },
+  { key: 'a', summary: 'Most students explain the effect of the words they pick.' },
+]
+const RAW = { points: RAW_POINTS, skills: RAW_SKILLS }
 const POINT = {
   title: "Points aren't developed",
   count: 2,
@@ -73,6 +85,13 @@ const POINT = {
              improved: 'The verb tilted shows danger, as if the boat could capsize.' },
   questions: QUESTIONS,
 }
+// The skills as saved and shown: strongest for the class first, with the
+// mark scheme's names.
+const SKILLS = [
+  { key: 'a', label: 'Analysis', summary: 'Most students explain the effect of the words they pick.' },
+  { key: 'b', label: 'Judgement', summary: 'Judgements are stated rather than argued.' },
+]
+const SAVED = JSON.stringify({ points: [POINT], skills: SKILLS })
 
 function reply() {
   return {
@@ -156,6 +175,17 @@ test('the source is each essay\'s improvements to the band above its middle mark
         skills: ['Analysis'], reason: 'Develops the point.' },
     ] },
   ])
+  // Every Luna essay's comment on each skill, strongest for the class first.
+  assert.deepEqual(SOURCE.skills, [
+    { key: 'a', label: 'Analysis', comments: [
+      { position: 'strongest', comment: 'Explains effects clearly.' },
+      { position: 'strongest', comment: 'Explains effects clearly.' },
+    ] },
+    { key: 'b', label: 'Judgement', comments: [
+      { position: 'weakest', comment: 'Judgements are brief.' },
+      { position: 'weakest', comment: 'Judgements are brief.' },
+    ] },
+  ])
   assert.ok(!JSON.stringify(SOURCE).includes('student_id'))
   assert.ok(!JSON.stringify(SOURCE).includes('Level 4 text'))
 })
@@ -178,36 +208,36 @@ test('essays without usable improvements are left out', () => {
 })
 
 test('points are checked against the source, counted and given their example in code', () => {
-  assert.deepEqual(classFeedbackPoints(RAW, SOURCE), [POINT])
-  const [point] = classFeedbackPoints([{ ...RAW[0], essay_ids: ['e1', 'e1', 'e9', 'e2'], example_change_id: 'c3' }], SOURCE)
+  assert.deepEqual(classFeedbackPoints(RAW_POINTS, SOURCE), [POINT])
+  const [point] = classFeedbackPoints([{ ...RAW_POINTS[0], essay_ids: ['e1', 'e1', 'e9', 'e2'], example_change_id: 'c3' }], SOURCE)
   assert.equal(point.count, 2)
   assert.deepEqual(point.example, { original: 'It is scary.', improved: 'It is scary because he is alone.' })
 })
 
 test('a point needs two real essays, real text and a question; an example from elsewhere is left off', () => {
-  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], essay_ids: ['e1', 'e9'] }], SOURCE), [])
-  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], title: 'x'.repeat(61) }], SOURCE), [])
-  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], title: 'It matches ao4-3a.' }], SOURCE), [])
-  assert.equal(classFeedbackPoints([{ ...RAW[0], example_change_id: 'c99' }], SOURCE)[0].example, null)
-  assert.equal(classFeedbackPoints([{ ...RAW[0], essay_ids: ['e2', 'e1'], example_change_id: 'c2' }], SOURCE)[0]
+  assert.deepEqual(classFeedbackPoints([{ ...RAW_POINTS[0], essay_ids: ['e1', 'e9'] }], SOURCE), [])
+  assert.deepEqual(classFeedbackPoints([{ ...RAW_POINTS[0], title: 'x'.repeat(61) }], SOURCE), [])
+  assert.deepEqual(classFeedbackPoints([{ ...RAW_POINTS[0], title: 'It matches ao4-3a.' }], SOURCE), [])
+  assert.equal(classFeedbackPoints([{ ...RAW_POINTS[0], example_change_id: 'c99' }], SOURCE)[0].example, null)
+  assert.equal(classFeedbackPoints([{ ...RAW_POINTS[0], essay_ids: ['e2', 'e1'], example_change_id: 'c2' }], SOURCE)[0]
     .example.original, 'He is sad.')
-  assert.equal(classFeedbackPoints(Array(5).fill(RAW[0]), SOURCE).length, 3)
+  assert.equal(classFeedbackPoints(Array(5).fill(RAW_POINTS[0]), SOURCE).length, 3)
   assert.deepEqual(classFeedbackPoints('not a list', SOURCE), [])
 })
 
 test('a point needs two or three questions that are questions; a fourth is cut', () => {
   for (const questions of [QUESTIONS.slice(0, 1), ['Think harder.', QUESTIONS[1]], [QUESTIONS[0], `${'x'.repeat(160)}?`],
     [QUESTIONS[0], ''], 'What now?', undefined, [QUESTIONS[0], 7]]) {
-    assert.deepEqual(classFeedbackPoints([{ ...RAW[0], questions }], SOURCE), [], JSON.stringify(questions))
+    assert.deepEqual(classFeedbackPoints([{ ...RAW_POINTS[0], questions }], SOURCE), [], JSON.stringify(questions))
   }
-  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], questions: QUESTIONS.slice(0, 2) }], SOURCE)[0].questions,
+  assert.deepEqual(classFeedbackPoints([{ ...RAW_POINTS[0], questions: QUESTIONS.slice(0, 2) }], SOURCE)[0].questions,
     QUESTIONS.slice(0, 2))
-  assert.deepEqual(classFeedbackPoints([{ ...RAW[0], questions: [...QUESTIONS, 'And then?'] }], SOURCE)[0].questions,
+  assert.deepEqual(classFeedbackPoints([{ ...RAW_POINTS[0], questions: [...QUESTIONS, 'And then?'] }], SOURCE)[0].questions,
     QUESTIONS)
 })
 
 test('the model\'s wording is cleaned; the example is the students\' own words, never sentence-filtered', () => {
-  const [point] = classFeedbackPoints([{ ...RAW[0],
+  const [point] = classFeedbackPoints([{ ...RAW_POINTS[0],
     title: '<b>Points</b> stop\u0007 short',
     questions: ['What could you add after each point? It matches ao4-3a.', QUESTIONS[1]] }], SOURCE)
   assert.equal(point.title, 'Points stop short')
@@ -215,15 +245,86 @@ test('the model\'s wording is cleaned; the example is the students\' own words, 
   assert.equal(point.example.improved, 'The verb tilted shows danger, as if the boat could capsize.')
 })
 
-test('stored points are read back checked and cleaned; anything else is nothing', () => {
-  assert.deepEqual(storedPoints(JSON.stringify([POINT])), [POINT])
-  assert.deepEqual(storedPoints(JSON.stringify([{ ...POINT, title: '<i>Points</i> stop short' }]))[0].title,
-    'Points stop short')
+test('stored feedback is read back checked and cleaned; anything else is nothing', () => {
+  assert.deepEqual(storedFeedback(SAVED), { points: [POINT], skills: SKILLS })
+  const tagged = storedFeedback(JSON.stringify({ points: [{ ...POINT, title: '<i>Points</i> stop short' }],
+    skills: [{ ...SKILLS[0], summary: '<b>Most</b> explain effects.' }, SKILLS[1]] }))
+  assert.equal(tagged.points[0].title, 'Points stop short')
+  assert.equal(tagged.skills[0].summary, 'Most explain effects.')
   const singleQuestion = { title: POINT.title, count: 2, example: null, question: 'Why?' }
   for (const bad of ['Limited judgement holds the class back.', '{}', '[{"title":1}]', null,
-    JSON.stringify([singleQuestion])]) {
-    assert.deepEqual(storedPoints(bad), [], String(bad))
+    JSON.stringify([POINT]), JSON.stringify({ points: [singleQuestion], skills: SKILLS })]) {
+    assert.deepEqual(storedFeedback(bad), { points: [], skills: [] }, String(bad))
   }
+})
+
+test('stored skills with anything unusable are dropped, and the points kept', () => {
+  for (const skills of [undefined, 'x', [{ ...SKILLS[0], summary: '' }, SKILLS[1]],
+    [{ ...SKILLS[0], label: 7 }, SKILLS[1]], [{ ...SKILLS[0], summary: 'x'.repeat(201) }, SKILLS[1]]]) {
+    assert.deepEqual(storedFeedback(JSON.stringify({ points: [POINT], skills })), { points: [POINT], skills: [] },
+      JSON.stringify(skills))
+  }
+})
+
+// A Luna essay with its own comments and best quotes, for the ranking.
+function commented(studentId, positions, quotes = []) {
+  const row = luna(studentId, [change('It is scary.', 'It is scary because he is alone.')])
+  const final = JSON.parse(row.final_result)
+  final.threadComments = Object.entries(positions).map(([threadKey, relativePosition]) => ({
+    threadKey, label: threadKey, relativePosition, comment: `Comment on ${threadKey}.` }))
+  final.result.evidence = quotes.map(([, descriptorIds], index) => ({ evidenceId: `q${index}`, descriptorIds }))
+  final.luna.quoteSkills = quotes.map(([threadKeys], index) => ({ evidenceId: `q${index}`, threadKeys }))
+  final.luna.skills = [{ key: 'a', label: 'Analysis' }, { key: 'b', label: 'Judgement' }, { key: 'c', label: 'References' }]
+  return { ...row, final_result: JSON.stringify(final) }
+}
+
+test('skills are ranked in code: strongest less weakest, then the levels reached, then the scheme', () => {
+  const rank = rows => classFeedbackSource(ocr, rows).skills.map(skill => skill.key)
+  assert.deepEqual(rank([
+    commented(1, { a: 'weakest', b: 'strongest', c: 'middle' }),
+    commented(2, { a: 'joint_weakest', b: 'joint_strongest', c: 'joint_weakest' }),
+  ]), ['b', 'c', 'a'])
+  // a and c tie on positions; c's best quotes reached higher levels.
+  assert.deepEqual(rank([
+    commented(1, { a: 'middle', b: 'strongest', c: 'middle' }, [[['c'], ['ao4-3x']], [['a'], ['ao4-2y']]]),
+    commented(2, { a: 'similar', b: 'similar', c: 'similar' }),
+  ]), ['b', 'c', 'a'])
+  // A full tie keeps the mark scheme's order.
+  assert.deepEqual(rank([commented(1, { a: 'similar', b: 'similar', c: 'similar' }),
+    commented(2, { a: 'similar', b: 'similar', c: 'similar' })]), ['a', 'b', 'c'])
+})
+
+test('the skills carry every essay\'s comment, anonymous; none without comments', () => {
+  const [first] = classFeedbackSource(ocr, [commented(2, { a: 'weakest', b: 'strongest', c: 'middle' }),
+    commented(1, { a: 'strongest', b: 'weakest', c: 'middle' })]).skills
+  // All tie, so the scheme's order; comments in student order (1, then 2).
+  assert.deepEqual(first, { key: 'a', label: 'Analysis', comments: [
+    { position: 'strongest', comment: 'Comment on a.' }, { position: 'weakest', comment: 'Comment on a.' }] })
+  const silent = ROWS.map(row => ({ ...row, final_result: JSON.stringify({
+    ...JSON.parse(row.final_result), threadComments: undefined }) }))
+  assert.deepEqual(classFeedbackSource(ocr, silent).skills, [])
+})
+
+test('skill sentences come back in the ranked order with the scheme\'s names, or not at all', () => {
+  assert.deepEqual(classFeedbackSkills(RAW_SKILLS, SOURCE), SKILLS)
+  // The model's own names are never used; unknown skills are ignored.
+  assert.deepEqual(classFeedbackSkills([...RAW_SKILLS.map(item => ({ ...item, label: 'Other' })),
+    { key: 'z', summary: 'Z.' }], SOURCE), SKILLS)
+  for (const bad of [RAW_SKILLS.slice(0, 1), [...RAW_SKILLS, RAW_SKILLS[0]],
+    [{ ...RAW_SKILLS[0], summary: '' }, RAW_SKILLS[1]], [{ ...RAW_SKILLS[0], summary: 'x'.repeat(201) }, RAW_SKILLS[1]],
+    [{ ...RAW_SKILLS[0], summary: 'It matches ao4-3a.' }, RAW_SKILLS[1]], 'not a list', undefined]) {
+    assert.deepEqual(classFeedbackSkills(bad, SOURCE), [], JSON.stringify(bad))
+  }
+  assert.equal(classFeedbackSkills([{ key: 'a', summary: '<b>Most</b> explain\u0007 effects.' },
+    RAW_SKILLS[0]], SOURCE)[0].summary, 'Most explain effects.')
+})
+
+test('unusable skill sentences leave the points saved and shown, without the skills', async () => {
+  const { deps, calls } = lesson({ answer: async () => ({ points: RAW_POINTS, skills: [] }) })
+  await post(deps)
+  await settle()
+  assert.deepEqual((await post(deps)).body, { status: 'complete', points: [POINT], skills: [], analyzedCount: 2 })
+  assert.equal(calls.saved.length, 1)
 })
 
 test('points saved by an earlier version of class feedback regenerate: the version is in the cache key', async () => {
@@ -265,15 +366,15 @@ test('the first request starts generation in the background and answers preparin
 
   finish(RAW)
   await settle()
-  assert.deepEqual((await post(deps)).body, { status: 'complete', points: [POINT], analyzedCount: 2 })
-  assert.deepEqual(calls.saved.map(saved => JSON.parse(saved)), [[POINT]])
+  assert.deepEqual((await post(deps)).body, { status: 'complete', points: [POINT], skills: SKILLS, analyzedCount: 2 })
+  assert.deepEqual(calls.saved.map(saved => JSON.parse(saved)), [{ points: [POINT], skills: SKILLS }])
   assert.equal(calls.generated, 1)
 })
 
 test('cached points for these marks are returned without a model call, even on a retry', async () => {
-  const { deps, calls } = lesson({ row: { class_feedback_hash: HASH, class_feedback_text: JSON.stringify([POINT]) } })
+  const { deps, calls } = lesson({ row: { class_feedback_hash: HASH, class_feedback_text: SAVED } })
   for (const body of [{}, { retry: true }]) {
-    assert.deepEqual((await post(deps, body)).body, { status: 'complete', points: [POINT], analyzedCount: 2 })
+    assert.deepEqual((await post(deps, body)).body, { status: 'complete', points: [POINT], skills: SKILLS, analyzedCount: 2 })
   }
   assert.equal(calls.generated, 0)
 })
@@ -301,11 +402,12 @@ test('a failed generation is answered failed, without calling again, until the t
   assert.deepEqual((await post(deps, { retry: true })).body, { status: 'preparing' })
   await settle()
   assert.equal(calls.generated, 2)
-  assert.deepEqual((await post(deps)).body, { status: 'complete', points: [POINT], analyzedCount: 2 })
+  assert.deepEqual((await post(deps)).body, { status: 'complete', points: [POINT], skills: SKILLS, analyzedCount: 2 })
 })
 
 test('points with nothing usable left count as failed and are not saved', async () => {
-  const { deps, calls } = lesson({ answer: async () => [{ ...RAW[0], essay_ids: ['e1'] }] })
+  const { deps, calls } = lesson({ answer: async () => ({ points: [{ ...RAW_POINTS[0], essay_ids: ['e1'] }],
+    skills: RAW_SKILLS }) })
   await post(deps)
   await settle()
   assert.deepEqual((await post(deps)).body, { status: 'failed' })

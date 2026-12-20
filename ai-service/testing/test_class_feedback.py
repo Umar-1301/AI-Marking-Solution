@@ -33,6 +33,25 @@ ESSAYS = [
 ]
 
 
+# The mark scheme's skills, strongest for the class first, each with the
+# comment on it for every essay (made-up wording).
+SKILLS = [
+    {"key": "a", "label": "Ideas", "comments": [
+        {"position": "strongest", "comment": "Picks out the main ideas clearly."},
+        {"position": "strongest", "comment": "Links ideas to the writer's purpose."},
+    ]},
+    {"key": "b", "label": "Judgement", "comments": [
+        {"position": "weakest", "comment": "States a view without arguing it."},
+        {"position": "weakest", "comment": "Judgements are brief."},
+    ]},
+]
+
+SKILL_SUMMARIES = [
+    SimpleNamespace(key="a", summary="Most students pick out the main ideas and link them to purpose."),
+    SimpleNamespace(key="b", summary="Judgements are stated rather than argued."),
+]
+
+
 QUESTIONS = [
     "What does your quotation actually show?",
     "Which word in it does the most work, and why?",
@@ -50,8 +69,9 @@ class FakeClient:
     """Stands in for llm_service.client. By default it reports back the token
     of the delimiter pair it was sent, as an honest model would."""
 
-    def __init__(self, points, token=None, error=None):
+    def __init__(self, points, token=None, error=None, skills=None):
         self.points = points
+        self.skills = SKILL_SUMMARIES if skills is None else skills
         self.token = token
         self.error = error
         self.request = None
@@ -76,31 +96,36 @@ class FakeClient:
             raise self.error
         sent = re.search(r"<<<MARK_SCHEME_OCR_([0-9a-f]{32})>>>", request['messages'][1]['content'])
         token = self.token if self.token is not None else sent.group(1)
-        parsed = SimpleNamespace(delimiter_token=token, points=self.points)
+        parsed = SimpleNamespace(delimiter_token=token, points=self.points, skills=self.skills)
         message = SimpleNamespace(refusal=None, parsed=parsed)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
 
-def generate(fake, essays=ESSAYS, environ=LUNA_KEY):
+def generate(fake, essays=ESSAYS, environ=LUNA_KEY, skills=SKILLS):
     with patch('class_feedback.client', fake), patch.dict(os.environ, environ, clear=False):
-        return generate_class_feedback('Evaluate fear', 'AO4 descriptors', essays)
+        return generate_class_feedback('Evaluate fear', 'AO4 descriptors', essays, skills)
+
+
+def generated_points(fake, **kwargs):
+    return generate(fake, **kwargs)["points"]
 
 
 class ClassFeedbackTests(unittest.TestCase):
-    def test_endpoint_returns_the_points(self):
-        points = [{"title": "T", "essay_ids": ["e1", "e2"],
-                   "example_change_id": "c1", "questions": ["Q?", "R?"]}]
-        with patch.object(main, 'generate_class_feedback', return_value=points) as call:
+    def test_endpoint_returns_the_points_and_the_skills(self):
+        feedback = {"points": [{"title": "T", "essay_ids": ["e1", "e2"],
+                                "example_change_id": "c1", "questions": ["Q?", "R?"]}],
+                    "skills": [{"key": "a", "summary": "S."}]}
+        with patch.object(main, 'generate_class_feedback', return_value=feedback) as call:
             response = TestClient(main.app).post('/class-feedback', json={
-                'question': 'Evaluate fear', 'scheme': 'AO4', 'essays': ESSAYS,
+                'question': 'Evaluate fear', 'scheme': 'AO4', 'essays': ESSAYS, 'skills': SKILLS,
             })
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {'points': points})
-        call.assert_called_once_with('Evaluate fear', 'AO4', ESSAYS)
+        self.assertEqual(response.json(), feedback)
+        call.assert_called_once_with('Evaluate fear', 'AO4', ESSAYS, SKILLS)
 
     def test_points_come_back_with_their_essays_and_example(self):
         fake = FakeClient([point()])
-        self.assertEqual(generate(fake), [{
+        self.assertEqual(generated_points(fake), [{
             "title": "Points aren't developed",
             "essay_ids": ["e1", "e2"], "example_change_id": "c1", "questions": QUESTIONS,
         }])
@@ -118,21 +143,21 @@ class PointCheckTests(unittest.TestCase):
     needs two real essays, and its example must be one of their changes."""
 
     def test_unknown_and_repeated_essays_are_dropped_and_a_point_needs_two(self):
-        [kept] = generate(FakeClient([
+        [kept] = generated_points(FakeClient([
             point(essay_ids=["e1", "e1", "e9", "e2"]),
             point(title="Only one essay", essay_ids=["e3", "e3", "e9"]),
         ]))
         self.assertEqual(kept["essay_ids"], ["e1", "e2"])
 
     def test_an_example_from_another_essay_or_unknown_is_left_off(self):
-        points = generate(FakeClient([
+        points = generated_points(FakeClient([
             point(example_change_id="c3"),
             point(title="Unknown example", example_change_id="c99"),
         ]))
         self.assertEqual([p["example_change_id"] for p in points], [None, None])
 
     def test_at_most_three_points(self):
-        points = generate(FakeClient([point(title=f"Point {n}") for n in range(5)]))
+        points = generated_points(FakeClient([point(title=f"Point {n}") for n in range(5)]))
         self.assertEqual([p["title"] for p in points], ["Point 0", "Point 1", "Point 2"])
 
     def test_points_with_empty_long_or_non_question_text_are_dropped(self):
@@ -146,7 +171,7 @@ class PointCheckTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), 'Class feedback had no usable points')
 
     def test_two_or_three_questions_in_order_more_are_cut_to_three(self):
-        [two, four] = generate(FakeClient([
+        [two, four] = generated_points(FakeClient([
             point(questions=QUESTIONS[:2]),
             point(title="Four", questions=[*QUESTIONS, "And then what?"]),
         ]))
@@ -154,10 +179,55 @@ class PointCheckTests(unittest.TestCase):
         self.assertEqual(four["questions"], QUESTIONS)
 
     def test_text_is_trimmed(self):
-        [kept] = generate(FakeClient([point(title="  Points aren't developed ",
+        [kept] = generated_points(FakeClient([point(title="  Points aren't developed ",
                                             questions=[f" {q} " for q in QUESTIONS])]))
         self.assertEqual(kept["title"], "Points aren't developed")
         self.assertEqual(kept["questions"], QUESTIONS)
+
+
+class SkillTests(unittest.TestCase):
+    """One sentence per skill for the teacher, on how the class does in it.
+    The order is the backend's (from the saved strongest and weakest skills),
+    never the model's, and the skill names are the mark scheme's."""
+
+    def test_each_skill_comes_back_in_the_order_it_was_sent_trimmed(self):
+        result = generate(FakeClient([point()], skills=[
+            SimpleNamespace(key="b", summary="  Judgements are stated rather than argued. "),
+            SimpleNamespace(key="a", summary="Most students pick out the main ideas."),
+        ]))
+        self.assertEqual(result["skills"], [
+            {"key": "a", "summary": "Most students pick out the main ideas."},
+            {"key": "b", "summary": "Judgements are stated rather than argued."},
+        ])
+
+    def test_a_missing_repeated_empty_or_long_summary_drops_the_skills_but_keeps_the_points(self):
+        a, b = SKILL_SUMMARIES
+        for skills in ([a], [a, b, b], [a, SimpleNamespace(key="b", summary="  ")],
+                       [a, SimpleNamespace(key="b", summary="x" * 201)]):
+            result = generate(FakeClient([point()], skills=skills))
+            self.assertEqual(result["skills"], [], skills)
+            self.assertEqual(len(result["points"]), 1)
+
+    def test_a_skill_that_was_not_sent_is_ignored(self):
+        result = generate(FakeClient([point()], skills=[*SKILL_SUMMARIES, SimpleNamespace(key="z", summary="Z.")]))
+        self.assertEqual([skill["key"] for skill in result["skills"]], ["a", "b"])
+
+    def test_without_skills_to_describe_there_are_none(self):
+        self.assertEqual(generate(FakeClient([point()]), skills=[])["skills"], [])
+
+    def test_the_skills_and_their_comments_go_inside_the_envelope(self):
+        fake = FakeClient([point()])
+        generate(fake)
+        user = fake.request['messages'][1]['content']
+        self.assertIn('States a view without arguing it.', user)
+        self.assertIn('"position": "weakest"', user)
+
+    def test_the_prompt_asks_for_one_plain_sentence_per_skill_in_the_order_given(self):
+        system = " ".join(class_feedback.SYSTEM_PROMPT.split())
+        for phrase in ("strongest for this class first", "one sentence for the teacher",
+                       "what most students do in it and what is commonly missing",
+                       "no numbers, marks or levels", "at most 200 characters"):
+            self.assertIn(phrase, system)
 
 
 class LunaKeyTests(unittest.TestCase):
@@ -183,7 +253,7 @@ class LunaKeyTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop('LUNA_GENERAL_API_KEY', None)
             with patch('class_feedback.client', fake), self.assertRaises(ClassFeedbackError) as caught:
-                generate_class_feedback('Evaluate fear', 'AO4 descriptors', ESSAYS)
+                generate_class_feedback('Evaluate fear', 'AO4 descriptors', ESSAYS, SKILLS)
         self.assertEqual(str(caught.exception), 'LUNA_GENERAL_API_KEY is not configured')
         self.assertIsNone(fake.request)
 
@@ -250,7 +320,7 @@ class EnvelopeTests(unittest.TestCase):
         with patch.object(main, 'generate_class_feedback',
                           side_effect=ClassFeedbackError('Class feedback could not be verified')):
             response = TestClient(main.app).post('/class-feedback', json={
-                'question': 'Q', 'scheme': 'S', 'essays': ESSAYS,
+                'question': 'Q', 'scheme': 'S', 'essays': ESSAYS, 'skills': SKILLS,
             })
         self.assertEqual(response.status_code, 502)
         self.assertEqual(response.json(), {'detail': 'Class feedback generation failed'})

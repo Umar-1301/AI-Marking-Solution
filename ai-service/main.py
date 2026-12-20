@@ -87,19 +87,22 @@ class ClassFeedbackInput(BaseModel):
     # Each essay's improvements to the band above, as e1, e2, ... with their
     # changes c1, c2, ... (backend/src/services/classFeedback.js).
     essays: list[dict]
+    # The mark scheme's skills, strongest for the class first, each with its
+    # comment from every essay.
+    skills: list[dict] = []
 
 
 @app.post("/class-feedback")
 async def class_feedback(request: ClassFeedbackInput):
     try:
-        points = await run_in_threadpool(
-            generate_class_feedback, request.question, request.scheme, request.essays
+        feedback = await run_in_threadpool(
+            generate_class_feedback, request.question, request.scheme, request.essays, request.skills
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail="Class feedback generation failed") from exc
-    return {"points": points}
+    return feedback
 
 
 # ── POST /ocr ─────────────────────────────────────────────────────────────────

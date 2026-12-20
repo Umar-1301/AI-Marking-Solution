@@ -2,7 +2,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  CLASS_FEEDBACK_CHECK_MS, classFeedbackCheckDelay, classFeedbackSummary, classPointsView,
+  CLASS_FEEDBACK_CHECK_MS, classFeedbackCheckDelay, classFeedbackSummary, classPointsView, classSkillsList,
 } from '../src/utils/classFeedback.js'
 
 // Made-up wording, not real student work.
@@ -23,6 +23,17 @@ test('each class point carries its example as a word diff, drawn like the improv
   ])
   assert.equal(plain.diff, null)
   assert.deepEqual(classPointsView(undefined), [])
+})
+
+test('the skills card lists the skills as sent, strongest first; anything unusable is left out', () => {
+  const skills = [
+    { key: 'a', label: 'Ideas', summary: 'Most students pick out the main ideas.' },
+    { key: 'b', label: 'Judgement', summary: 'Judgements are stated rather than argued.' },
+  ]
+  assert.deepEqual(classSkillsList(skills), skills)
+  assert.deepEqual(classSkillsList([...skills, { key: 'c', label: 'References' }, null, { label: 'x', summary: 'y' }]),
+    skills)
+  for (const value of [undefined, null, 'skills', {}]) assert.deepEqual(classSkillsList(value), [])
 })
 
 test('the panel asks again only while the takeaway is being prepared', () => {

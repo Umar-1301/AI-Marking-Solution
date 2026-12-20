@@ -6810,6 +6810,43 @@ body::after {
   line-height: 1.45;
 }
 
+/* Skills, strongest to weakest: a plain list down a rail that fades from the
+   accent (strongest) to grey (weakest). The order and the Strongest and
+   Weakest labels carry the meaning; the rail only echoes it. No numbers. */
+.class-feedback-strip > .class-feedback-skills { flex-basis: 360px; }
+
+.class-feedback-skills .class-feedback-card-header { margin-bottom: 10px; }
+
+.class-feedback-skills-list {
+  margin: 4px 0 6px;
+  padding-left: 12px;
+  border-left: 2px solid;
+  border-image: linear-gradient(var(--accent-2), var(--text-muted)) 1;
+  list-style: none;
+}
+
+.class-feedback-skills-list li {
+  display: grid;
+  gap: 2px;
+  padding: 8px 0;
+}
+
+.class-feedback-skills-list li + li { border-top: 1px solid var(--border); }
+
+.class-feedback-skills-name {
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.class-feedback-skills-summary {
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
 /* Class-wide: one slim line above the list. */
 .feedback-banner {
   margin-bottom: 16px;

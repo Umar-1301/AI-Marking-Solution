@@ -15,6 +15,18 @@ export function classPointsView(points) {
   }))
 }
 
+// The skills card's rows (backend services/classFeedback.js): each skill of
+// the mark scheme with one sentence on how the class does in it, in the
+// order sent, strongest first. Anything without a key, name and sentence is
+// left out.
+const isText = value => typeof value === 'string' && value.length > 0
+
+export function classSkillsList(skills) {
+  return (Array.isArray(skills) ? skills : [])
+    .filter(skill => isText(skill?.key) && isText(skill.label) && isText(skill.summary))
+    .map(({ key, label, summary }) => ({ key, label, summary }))
+}
+
 const SCORE_BANDS = ['0–24%', '25–49%', '50–74%', '75–100%']
 
 // How often the class panel asks again while the backend prepares the
