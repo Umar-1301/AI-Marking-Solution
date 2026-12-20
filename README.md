@@ -401,6 +401,8 @@ A full CRUD API for class and student management: list classes (with student cou
 
 ### 6. Lessons Route & Streaming OCR
 
+> **Removed (December 2026).** `POST /lessons` ran OCR inside the request, outside the queue, the OCR-per-minute gate and the attempt limits, and nothing in the frontend called it any more. Mark schemes now only come in through the queued `POST /lessons/mark-scheme-jobs` flow, or are reused from an earlier lesson (`POST /lessons/:sourceLessonId/reuse`). The route, its multipart upload middleware (`makeFileSecurity`, `makeValidateFile`) and `ocrLogger` are gone. The section below is kept as a record of what was built.
+
 **What was built**
 
 `POST /lessons` accepts a mark scheme file, runs it through the Python OCR service, and writes the lesson and OCR text to the database in a single transaction. Progress is streamed back to the browser as newline-delimited JSON so the frontend can show a real-time progress bar for each OCR phase.

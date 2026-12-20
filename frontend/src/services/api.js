@@ -56,59 +56,6 @@ export async function getLessonQuestions(lessonId) {
     return data
 }
 
-// onEvent(event) fires for each streamed progress event:
-//   { type: 'security_pass' }
-//   { type: 'ai_dispatched' }
-//   { type: 'ocr_file_type', fileType, pageCount }
-//   { type: 'ocr_page', index, totalPages }
-//   { type: 'done', data: { id, class_id, class_name, paper_type, questions } }
-//   { type: 'error', message, detail, code, status }
-export async function createLesson(classId, markSchemeFile, onEvent = () => { }) {
-    const formData = new FormData()
-    formData.append('markScheme', markSchemeFile)
-    formData.append('classId', classId)
-
-    const response = await fetch(`${API_BASE}/lessons`, {
-        method: 'POST',
-        credentials: 'include',
-        body: formData,
-    })
-
-    const contentType = response.headers.get('content-type') ?? ''
-    if (!contentType.includes('ndjson')) {
-        if (contentType.includes('json')) {
-            const data = await response.json()
-            throw new Error(data.error || 'Failed to create lesson')
-        }
-        throw new Error(`Server error (${response.status}) — is the backend running?`)
-    }
-
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let result = null
-
-    while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop()
-
-        for (const line of lines) {
-            if (!line.trim()) continue
-            const event = JSON.parse(line)
-            onEvent(event)
-            if (event.type === 'done') result = event.data
-            if (event.type === 'error') throw new Error(event.message)
-        }
-    }
-
-    if (!result) throw new Error('Lesson creation did not complete')
-    return result
-}
-
 export async function createMarkSchemeJob(classId, file) {
     const response = await fetch(`${API_BASE}/lessons/mark-scheme-jobs`, {
         method: 'POST',
@@ -141,9 +88,9 @@ export async function getMarkSchemeJob(jobId) {
 }
 
 // Clones a previous lesson's already-extracted mark scheme into a new lesson
-// for the given class — no re-OCR. Returns the same shape createLesson's
-// streamed 'done' event does, so callers can branch on has_multiple_questions
-// identically either way.
+// for the given class — no re-OCR. Returns { id, class_id, class_name,
+// has_multiple_questions }, so callers know whether to open the question
+// picker next.
 export async function reuseMarkScheme(sourceLessonId, classId) {
     const response = await fetch(`${API_BASE}/lessons/${sourceLessonId}/reuse`, {
         method: 'POST',

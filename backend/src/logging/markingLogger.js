@@ -2,6 +2,7 @@ import winston from 'winston'
 import DailyRotateFile from 'winston-daily-rotate-file'
 import { fileURLToPath } from 'url'
 import path from 'path'
+import crypto from 'crypto'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const LOG_DIR = path.resolve(__dirname, '..', '..', 'logs')
@@ -74,6 +75,12 @@ const logger = winston.createLogger({
 })
 
 // ─── Exports ───────────────────────────────────────────────────────────────────
+
+// A short hex id that ties together every line logged for one mark request.
+// The route stores it on req._requestId before the first log call.
+export function generateRequestId() {
+    return crypto.randomBytes(4).toString('hex')
+}
 
 export function logMarkStart(req, lessonId, studentId) {
     logger.info('', { event: 'mark_start', requestId: req._requestId, userId: req.user?.id })

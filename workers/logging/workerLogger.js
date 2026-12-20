@@ -1,7 +1,7 @@
 // Same daily-rotating-file convention as backend/src/logging/ — a separate
 // log file per day, kept for 30 days. This service has no marking logic
 // wired up yet, so only lifecycle events exist to log right now; the named
-// per-event function pattern (mirroring ocrLogger.js/markingLogger.js) is
+// per-event function pattern (mirroring the backend's markingLogger.js) is
 // kept anyway so future events slot in without changing the shape.
 import winston from 'winston'
 import DailyRotateFile from 'winston-daily-rotate-file'
