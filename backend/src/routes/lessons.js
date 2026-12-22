@@ -12,7 +12,6 @@ import { retryMarkingRoute } from './retryMarking.js'
 import { teacherJobError } from '../services/jobErrors.js'
 import { teacherFacingEnvelope, teacherFacingResult } from '../services/teacherFacing.js'
 import { validateFilename } from '../middleware/fileSecurity.js'
-import { generateRequestId, logMarkStart, logMarkFailed } from '../logging/markingLogger.js'
 import {
     deleteStudentWork,
     downloadStudentWork,
@@ -59,15 +58,6 @@ function getSelectedQuestion(ocrRow) {
 
     const idx = ocrRow.selected_question_index ?? 0
     return questions[idx] ?? questions[0]
-}
-
-// Picks out the question-specific slice of structured_scheme the teacher
-// selected on the question-picker page, so only that question's AOs/bands go
-// to the LLM — not the whole paper — for multi-question mark schemes. Falls
-// back to the raw OCR text if there's no structured_scheme to parse at all.
-function resolveScheme(ocrRow) {
-    const question = getSelectedQuestion(ocrRow)
-    return question ? JSON.stringify(question) : ocrRow.ocr_text
 }
 
 // GET /lessons — all lessons belonging to the logged-in teacher, newest first.
@@ -576,88 +566,6 @@ router.post('/:lessonId/mark-students', async (req, res, next) => {
         })
     } catch (err) {
         if (err.status) return res.status(err.status).json({ error: err.message, studentId: err.studentId })
-        next(err)
-    }
-})
-
-// POST /lessons/:lessonId/mark-student — verify the authenticated teacher,
-// lesson, student and uploaded work, then hand the request to the marking
-// worker through Service Bus. Marking is deliberately no longer performed by
-// the HTTP request.
-router.post('/:lessonId/mark-student', async (req, res, next) => {
-    const lessonId = Number(req.params.lessonId)
-    const studentId = Number(req.body.studentId)
-    const teacherId = req.user.id
-
-    if (!Number.isSafeInteger(lessonId) || lessonId <= 0) {
-        return res.status(400).json({ error: 'Valid lesson ID is required' })
-    }
-    if (!Number.isSafeInteger(studentId) || studentId <= 0) {
-        return res.status(400).json({ error: 'Valid student ID is required' })
-    }
-
-    // Ties together this request's lines in the marking log.
-    req._requestId = generateRequestId()
-    logMarkStart(req, lessonId, studentId)
-
-    // ownership of lesson id to teacher id is checked against db
-    try {
-        const ocrRow = await lessonDb.getOcrText(
-            lessonId,
-            teacherId
-        )
-        if (!ocrRow) {
-            return res.status(404).json({
-                error: 'Lesson not found'
-            })
-        }
-        if (!ocrRow.confirmed_question_text?.trim()) {
-            return res.status(409).json({ error: 'Confirm the question before submitting student work' })
-        }
-
-        const { jobs, created } = await lessonDb.submitUploads(lessonId, teacherId, [studentId])
-        const job = jobs[0]
-
-        if (created) {
-            try {
-                await sendStudentMarkingRequest({
-                    jobId: job.job_id, teacherId, lessonId, studentId,
-                })
-                await markingJobDb.markPublished(job.job_id)
-            } catch (err) {
-                // The committed row is recovery-eligible if publication fails.
-                console.error(`Could not publish student marking job ${job.job_id}:`, err)
-            }
-        }
-
-        res.status(202).json({
-            ok: true,
-            queued: true,
-            jobId: job.job_id,
-            status: 'queued',
-            requestId: req._requestId,
-            studentId,
-        })
-
-    } catch (err) {
-        logMarkFailed(req, err)
-        if (err.status) return res.status(err.status).json({ error: err.message, studentId: err.studentId })
-
-        // Preserve the structured error information supplied by aiService.
-        if (
-            err &&
-            typeof err === 'object' &&
-            ('aiStatus' in err || 'aiErrorCode' in err)
-        ) {
-            return res.status(err.aiStatus ?? 502).json({
-                error: 'Marking failed',
-                detail: err.aiBody ?? null,
-                code: err.aiErrorCode ?? null,
-            })
-        }
-
-        // Database and Blob infrastructure errors go through the central
-        // handler, which logs them without exposing internals to the browser.
         next(err)
     }
 })

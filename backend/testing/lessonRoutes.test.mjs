@@ -36,3 +36,16 @@ test('the other ways to get a lesson stay: reusing a scheme, and reading lessons
     assert.equal(served('post', '/:sourceLessonId/reuse'), true)
     assert.equal(served('get', '/'), true)
 })
+
+// POST /lessons/:lessonId/mark-student, the single-student route, is gone:
+// nothing in the frontend called it. Essays are queued by the class's
+// "Submit N students" (mark-students) or re-marked one at a time by retry,
+// the two routes the marking limits cover.
+test('POST /lessons/:lessonId/mark-student is not served', () => {
+    assert.equal(served('post', '/:lessonId/mark-student'), false)
+})
+
+test('marking still goes through mark-students and retry', () => {
+    assert.equal(served('post', '/:lessonId/mark-students'), true)
+    assert.equal(served('post', '/:lessonId/results/:studentId/retry'), true)
+})
