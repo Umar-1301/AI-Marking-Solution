@@ -1,11 +1,11 @@
 import express from 'express'
-import { lessonDb, markSchemeJobDb } from '../db/index.js'
+import { lessonDb, limitDb, markSchemeJobDb } from '../db/index.js'
 import {
     generateMarkSchemeUploadUrl, getMarkSchemeProperties, markSchemeBlobName,
 } from '../services/markSchemeBlobService.js'
 import { sendMarkSchemeRequest } from '../services/queueService.js'
 import { FileRejectedError, checkDeclaredFile } from '../services/fileChecks.js'
-import { testFlowId, traceMarkScheme } from '../logging/markSchemeTrace.js'
+import { makeQueueMarkScheme } from './queueMarkScheme.js'
 
 const router = express.Router()
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -42,49 +42,10 @@ router.post('/', async (req, res, next) => {
     }
 })
 
-router.post('/:jobId/queue', async (req, res, next) => {
-    const { jobId } = req.params
-    if (!UUID.test(jobId)) return res.status(400).json({ error: 'Invalid job ID' })
-
-    try {
-        const job = await markSchemeJobDb.findOwned(jobId, req.user.id)
-        if (!job) return res.status(404).json({ error: 'Job not found' })
-        if (job.status === 'queued' || job.status === 'processing' || job.status === 'ocr' || job.status === 'complete') {
-            return res.status(202).json({ jobId, status: job.status })
-        }
-        if (job.status !== 'awaiting_upload' || !job.blob_name) {
-            return res.status(409).json({ error: 'Job cannot be queued' })
-        }
-
-        const properties = await getMarkSchemeProperties(job.blob_name)
-        if (!properties) {
-            return res.status(400).json({ error: 'Mark scheme upload has not completed' })
-        }
-        // Size from the stored Blob, so an oversized upload is refused here
-        // rather than downloaded by the consumer.
-        try {
-            checkDeclaredFile({
-                fileName: job.file_name, mimeType: job.mime_type, size: properties.contentLength,
-            })
-        } catch (err) {
-            if (err instanceof FileRejectedError) return res.status(400).json({ error: err.message })
-            throw err
-        }
-
-        const queued = await markSchemeJobDb.markQueued(jobId, req.user.id, properties.etag)
-        if (!queued) return res.status(409).json({ error: 'Job was already queued' })
-        try {
-            await sendMarkSchemeRequest(jobId)
-            traceMarkScheme('queued', { flow_id: testFlowId(req), job_id: jobId })
-        } catch (err) {
-            await markSchemeJobDb.restorePending(jobId, req.user.id)
-            throw err
-        }
-        res.status(202).json({ jobId, status: 'queued' })
-    } catch (err) {
-        next(err)
-    }
-})
+// POST /lessons/mark-scheme-jobs/:jobId/queue -- see routes/queueMarkScheme.js.
+router.post('/:jobId/queue', makeQueueMarkScheme({
+    markSchemeJobDb, getMarkSchemeProperties, sendMarkSchemeRequest, limitDb,
+}))
 
 router.get('/:jobId', async (req, res, next) => {
     if (!UUID.test(req.params.jobId)) return res.status(400).json({ error: 'Invalid job ID' })

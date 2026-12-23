@@ -1,6 +1,8 @@
+import './placeholderEnv.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { makeRetryMarking, retryMarkingRoute, retryRefusal } from '../src/routes/retryMarking.js'
+import { LimitError } from '../src/services/limits.js'
 
 // The saved result of an "Earlier mark" essay: final marking failed, so only
 // the holistic mark shows.
@@ -11,7 +13,7 @@ const EARLIER = {
 
 // Teacher 1 owns lesson 9, where student 3 has a marked essay. The fake
 // applies the route's refusal rule to the row, as the SQL transaction does.
-function deps({ row = EARLIER, publish = async () => {} } = {}) {
+function deps({ row = EARLIER, publish = async () => {}, limited = null } = {}) {
     const calls = { queued: [], published: [], markedPublished: [] }
     return {
         calls,
@@ -20,6 +22,7 @@ function deps({ row = EARLIER, publish = async () => {} } = {}) {
                 if (lessonId !== 9 || teacherId !== 1 || studentId !== 3 || !row) return { notFound: true }
                 const refusal = refusalFor(row)
                 if (refusal) return { refusal }
+                if (limited) throw limited
                 calls.queued.push({ lessonId, teacherId, studentId })
                 return { jobId: 'job-1' }
             },
@@ -31,7 +34,8 @@ function deps({ row = EARLIER, publish = async () => {} } = {}) {
 
 function fakeRes() {
     return {
-        statusCode: 200, body: null,
+        statusCode: 200, body: null, headers: {},
+        set(name, value) { this.headers[name] = value; return this },
         status(code) { this.statusCode = code; return this },
         json(value) { this.body = value; return this },
     }
@@ -56,6 +60,17 @@ test('an Earlier mark essay is queued again with its uploaded file and published
     assert.deepEqual(calls.queued, [{ lessonId: 9, teacherId: 1, studentId: 3 }])
     assert.deepEqual(calls.published, [{ jobId: 'job-1', teacherId: 1, lessonId: 9, studentId: 3 }])
     assert.deepEqual(calls.markedPublished, ['job-1'])
+})
+
+test('with no retries left this hour: 429 with when to try again, and nothing queued or sent', async () => {
+    const { res, calls } = await call({ limited: new LimitError('markingRetry', 200) })
+    assert.equal(res.statusCode, 429)
+    assert.equal(res.headers['Retry-After'], '200')
+    assert.deepEqual(res.body, {
+        error: 'You can retry marking 30 essays an hour. Try again in 4 minutes.', retryAfterSeconds: 200,
+    })
+    assert.deepEqual(calls.queued, [])
+    assert.deepEqual(calls.published, [])
 })
 
 test('a skipped final marking also shows the earlier mark, so it can be retried', async () => {

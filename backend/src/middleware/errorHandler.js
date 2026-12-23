@@ -1,6 +1,11 @@
 import { testFlowId, traceMarkScheme } from '../logging/markSchemeTrace.js'
+import { LimitError } from '../services/limits.js'
+import { sendLimit } from './rateLimit.js'
 
 export function errorHandler(err, req, res, _next) {
+    // A reached limit is an answer, not a failure: its message is written for
+    // the teacher and says nothing internal (services/limits.js).
+    if (err instanceof LimitError) return sendLimit(res, err)
     const flowId = testFlowId(req)
     if (flowId) {
         traceMarkScheme('http_error', {

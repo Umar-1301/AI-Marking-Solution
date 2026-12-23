@@ -144,9 +144,14 @@ function ClassFeedbackOverview({ lessonId, results, checked, checkCount, blindPe
               <p className="class-feedback-empty">Available when marking and blind checks finish. Refresh this page then.</p>
             ) : insight.status === 'insufficient' ? (
               <p className="class-feedback-empty">There aren't enough improved essays yet to find a shared pattern.</p>
-            ) : insight.status === 'failed' ? (
+            ) : insight.status === 'failed' || insight.status === 'limited' ? (
+              // limited: the teacher's class feedback limit is reached; the
+              // backend's message says when to try again.
               <div className="class-feedback-insight-retry">
-                <p className="class-feedback-empty">Class feedback is unavailable right now.</p>
+                <p className="class-feedback-empty">
+                  {insight.status === 'limited' && typeof insight.message === 'string'
+                    ? insight.message : 'Class feedback is unavailable right now.'}
+                </p>
                 <button type="button" onClick={() => {
                   setInsight({ status: 'preparing' })
                   setAttempt(previous => ({ count: previous.count + 1, retry: true }))

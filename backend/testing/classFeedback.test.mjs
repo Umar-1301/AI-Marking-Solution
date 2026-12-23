@@ -10,6 +10,7 @@ process.env.SQL_DATABASE ??= 'test'
 const { classFeedbackSource, classFeedbackHash, classFeedbackText, classFeedbackPoints, classFeedbackSkills,
         storedFeedback, runClassFeedback } = await import('../src/services/classFeedback.js')
 const { classFeedbackRoute, makeClassFeedbackRoute } = await import('../src/routes/classFeedback.js')
+const { LimitError } = await import('../src/services/limits.js')
 
 const ocr = {
   structured_scheme: JSON.stringify({ questions: [{
@@ -107,7 +108,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 // A lesson ready for class feedback. The fake lesson row behaves like the
 // claim, save and fail statements in lessonDb (checked against SQL Server
 // separately). generate is called through `answer`.
-function lesson({ answer = async () => RAW, row = {}, rows = ROWS } = {}) {
+function lesson({ answer = async () => RAW, row = {}, rows = ROWS, limited = null } = {}) {
   const state = { class_feedback_hash: null, class_feedback_text: null,
     class_feedback_status: null, class_feedback_pending_hash: null, ...row }
   const calls = { found: 0, generated: 0, saved: [], failed: [], sources: [] }
@@ -119,9 +120,11 @@ function lesson({ answer = async () => RAW, row = {}, rows = ROWS } = {}) {
       const cached = state.class_feedback_hash === hash && state.class_feedback_text
       const held = state.class_feedback_pending_hash === hash && (state.class_feedback_status === 'generating'
         || (state.class_feedback_status === 'failed' && !retry))
-      if ((cached && !retry) || held) return false
+      if ((cached && !retry) || held) return { claimed: false }
+      // At the limit the claim is rolled back: nothing about the lesson changes.
+      if (limited) return { claimed: false, limited }
       Object.assign(state, { class_feedback_status: 'generating', class_feedback_pending_hash: hash })
-      return true
+      return { claimed: true }
     },
     saveClassFeedback: async (_lesson, _teacher, hash, points) => {
       if (state.class_feedback_status !== 'generating' || state.class_feedback_pending_hash !== hash) return false
@@ -403,6 +406,18 @@ test('a failed generation is answered failed, without calling again, until the t
   await settle()
   assert.equal(calls.generated, 2)
   assert.deepEqual((await post(deps)).body, { status: 'complete', points: [POINT], skills: SKILLS, analyzedCount: 2 })
+})
+
+test('with no generations left this hour it answers limited, with when to try again, and calls nothing', async () => {
+  const { deps, calls, state } = lesson({ limited: new LimitError('classFeedback', 700) })
+  assert.deepEqual((await post(deps)).body, {
+    status: 'limited',
+    message: 'Class feedback can be generated 20 times an hour. Try again in 12 minutes.',
+    retryAfterSeconds: 700,
+  })
+  await settle()
+  assert.equal(calls.generated, 0)
+  assert.equal(state.class_feedback_status, null)
 })
 
 test('points with nothing usable left count as failed and are not saved', async () => {

@@ -6,10 +6,15 @@
 // submitted session's upload lock is unchanged.
 // The browser sends only the ids, with an empty JSON body. Ownership and
 // eligibility are checked in one SQL transaction (lessonDb.queueMarkingRetry),
-// which locks the lesson so two clicks can't queue two jobs. Database and queue access
+// which locks the lesson so two clicks can't queue two jobs, and takes a slot
+// from the teacher's retry limit (config/limits.js markingRetry, 30 an hour);
+// with none left nothing is queued and the answer is 429 with when to try
+// again. Database and queue access
 // are passed in so the handler can be tested without SQL or Service Bus
 // (backend/testing/retryMarking.test.mjs).
 import { inputSecurity } from '../middleware/inputSecurity.js'
+import { sendLimit } from '../middleware/rateLimit.js'
+import { LimitError } from '../services/limits.js'
 
 const validId = id => Number.isSafeInteger(id) && id > 0
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'processing', 'marking_queued', 'marking'])
@@ -60,6 +65,7 @@ export function makeRetryMarking({ lessonDb, markingJobDb, sendStudentMarkingReq
             }
             res.status(202).json({ jobId: queued.jobId })
         } catch (err) {
+            if (err instanceof LimitError) return sendLimit(res, err)
             next(err)
         }
     }

@@ -20,6 +20,7 @@ import { prepareCameraUpload, prepareStudentUpload, readSavedWork, sourceForAdde
 import MobileCamera from '../components/MobileCamera'
 import useCompactView from '../hooks/useCompactView'
 import { uploadPageRedirect } from '../utils/sessionRoutes'
+import { afterSubmitError } from '../utils/markingSubmit'
 
 const CIRCUMFERENCE = 2 * Math.PI * 26
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'processing', 'marking_queued', 'marking'])
@@ -260,6 +261,9 @@ function StudentMarking() {
   const [isMarkingRun, setIsMarkingRun] = useState(false)
   const [draftFiles, setDraftFiles] = useState({})
   const [uploadLoadError, setUploadLoadError] = useState(null)
+  // A refused Submit that queued nothing (the marking limit), shown once
+  // under the button (utils/markingSubmit.js).
+  const [submitNotice, setSubmitNotice] = useState(null)
   const [mobileSubmitted, setMobileSubmitted] = useState(false)
   const [confirmingSubmit, setConfirmingSubmit] = useState(false)
   const isCompact = useCompactView()
@@ -590,6 +594,7 @@ function StudentMarking() {
     if (studentIdsToMark.length === 0) return
 
     setIsMarkingRun(true)
+    setSubmitNotice(null)
 
     try {
       setMarkStates(previous => ({
@@ -613,20 +618,11 @@ function StudentMarking() {
       setLesson(previous => ({ ...previous, session_status: 'processing', session_submitted_at: new Date().toISOString() }))
       if (isCompact) setMobileSubmitted(true)
     } catch (err) {
-      const rejectedStudentId = Number(err.studentId)
-      const missingUpload = err.status === 400 &&
-        studentIdsToMark.includes(rejectedStudentId)
-      const nextStates = Object.fromEntries(studentIdsToMark.map(studentId => [
-        studentId, missingUpload
-          ? { status: 'uploaded' }
-          : { status: 'failed', error: err.message },
-      ]))
-      if (missingUpload) {
-        nextStates[rejectedStudentId] = { status: 'uploadError', error: err.message }
-      }
+      const { states, notice } = afterSubmitError(err, studentIdsToMark)
+      setSubmitNotice(notice)
       setMarkStates(previous => ({
         ...previous,
-        ...nextStates,
+        ...states,
       }))
     } finally {
       setIsMarkingRun(false)
@@ -888,6 +884,7 @@ function StudentMarking() {
       >
         {isMarkingRun ? 'Submitting…' : `Submit ${uploadedCount} ${uploadedCount === 1 ? 'student' : 'students'}`}
       </button>
+      {submitNotice && <p className="ms-ocr-error" role="alert">{submitNotice}</p>}
 
       {confirmingSubmit && (
         <div className="marking-submit-confirm" role="group" aria-label="Confirm student submission">

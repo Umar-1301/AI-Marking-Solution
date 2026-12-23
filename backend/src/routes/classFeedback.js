@@ -9,9 +9,13 @@
 //   complete     the cached points and skills for the current marks, with analyzedCount
 //   preparing    a generation for the current marks is running; ask again
 //   failed       the generation for the current marks failed
+//   limited      the teacher has no class feedback generations left this
+//                hour (config/limits.js classFeedback); with message and
+//                retryAfterSeconds
 // A generation starts only when this request wins lessonDb.claimClassFeedback
 // (one conditional UPDATE, so two tabs or two backend replicas never both
-// call the model). It then runs in the background (runClassFeedback) and
+// call the model), which also takes a slot from the teacher's limit; checks
+// that can't start one never use a slot. It then runs in the background (runClassFeedback) and
 // saves the points, or records the failure, for those marks. A failure is
 // not retried by checks, only by the panel's Try again ({ retry: true }).
 //
@@ -73,11 +77,16 @@ export function makeClassFeedbackRoute({ lessonDb, markingDb, blindPending = asy
             const cached = cachedFor(await lessonDb.getClassFeedback(lessonId, teacherId), hash)
             if (cached.points.length > 0) return complete(cached)
 
-            if (await lessonDb.claimClassFeedback(lessonId, teacherId, hash, req.body.retry === true)) {
+            const claim = await lessonDb.claimClassFeedback(lessonId, teacherId, hash, req.body.retry === true)
+            if (claim.claimed) {
                 // Not awaited: runClassFeedback never rejects, and the
                 // outcome is read back from the lesson by later checks.
                 runClassFeedback({ lessonDb, generate }, lessonId, teacherId, hash, source)
                 return res.json({ status: 'preparing' })
+            }
+            if (claim.limited) {
+                return res.json({ status: 'limited', message: claim.limited.message,
+                                  retryAfterSeconds: claim.limited.retryAfterSeconds })
             }
 
             // Not ours to start: read where it stands now.

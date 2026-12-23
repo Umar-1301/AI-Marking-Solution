@@ -64,6 +64,29 @@ export default {
     // Teacher review screen (routes/review.js). Off unless explicitly "true",
     // until it has been tested end to end.
     TEACHER_REVIEW_ENABLED: process.env.TEACHER_REVIEW_ENABLED === 'true',
+    // How many proxies in front of the backend to trust for the client's IP
+    // (X-Forwarded-For): Express's `trust proxy`. In Azure a request passes
+    // the frontend's ingress, nginx and the backend's own ingress, so 1 may
+    // give nginx's address for every user. Set it from what LOG_CLIENT_IP
+    // shows on staging.
+    TRUST_PROXY_HOPS: (() => {
+        const hops = Number(process.env.TRUST_PROXY_HOPS ?? 1)
+        if (!Number.isInteger(hops) || hops < 0 || hops > 5) {
+            throw new Error('TRUST_PROXY_HOPS must be a whole number from 0 to 5')
+        }
+        return hops
+    })(),
+    // The sign-up and sign-in limits per IP (config/limits.js signup and
+    // loginIp). Off unless explicitly "true": if the backend can't see each
+    // user's real IP, every user shares one "IP" and one person's failed
+    // sign-ins would lock everyone out. Turn on once LOG_CLIENT_IP has shown
+    // real client addresses with TRUST_PROXY_HOPS set. The email and teacher
+    // limits apply either way.
+    IP_LIMITS_ENABLED: process.env.IP_LIMITS_ENABLED === 'true',
+    // Logs the IP Express sees and the X-Forwarded-For header for each /auth
+    // request, to check TRUST_PROXY_HOPS. IP addresses are personal data:
+    // switch it on only for that check, then off. Off unless "true".
+    LOG_CLIENT_IP: process.env.LOG_CLIENT_IP === 'true',
     MAX_FILE_SIZE_MB: 5,
     // Mark scheme uploads; student work has its own five-page check.
     MAX_PDF_PAGES: 150,

@@ -5,18 +5,9 @@
 // request: no queue, no OCR-per-minute gate, no attempt limits. It is gone.
 // Mark schemes only go through the queued /lessons/mark-scheme-jobs flow, or
 // are reused from an earlier lesson.
+import './placeholderEnv.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
-
-// Placeholders so the router's imports load. Nothing here connects to SQL,
-// Blob storage or Service Bus.
-const PLACEHOLDERS = {
-    JWT_SECRET: 'test', PASSWORD_PEPPER: 'test', EMAIL_PEPPER: 'test',
-    SQL_SERVER: '127.0.0.1', SQL_DATABASE: 'test',
-    AZURE_STORAGE_ACCOUNT_URL: 'https://example.invalid',
-    AZURE_SERVICEBUS_NAMESPACE: 'example.invalid',
-}
-for (const [key, value] of Object.entries(PLACEHOLDERS)) process.env[key] ??= value
 
 // db/index.js starts connecting its pool on import; nothing here queries it,
 // so the attempt is closed and its failure ignored.

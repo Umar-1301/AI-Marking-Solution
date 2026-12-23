@@ -51,7 +51,7 @@ try {
 
     const pending = await markSchemeJobDb.createPending(teacherId, classId, 'pending.pdf', 'application/pdf')
     await markSchemeJobDb.setBlobName(pending.job_id, teacherId, 'pending.pdf')
-    assert.equal(await markSchemeJobDb.markQueued(pending.job_id, teacherId, 'etag'), true)
+    assert.equal((await markSchemeJobDb.markQueued(pending.job_id, teacherId, 'etag')).queued, true)
     const pendingRecovery = await appPool.request()
         .input('id', sql.UniqueIdentifier, pending.job_id)
         .query('SELECT recovery_due_at FROM dbo.mark_scheme_jobs WHERE job_id = @id')

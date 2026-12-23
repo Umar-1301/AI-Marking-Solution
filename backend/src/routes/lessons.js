@@ -9,6 +9,7 @@ import { resultsReview } from '../services/resultsReview.js'
 import { classFeedbackRoute } from './classFeedback.js'
 import { pickMarkRoute } from './pickMark.js'
 import { retryMarkingRoute } from './retryMarking.js'
+import { makeMarkStudents } from './markStudents.js'
 import { teacherJobError } from '../services/jobErrors.js'
 import { teacherFacingEnvelope, teacherFacingResult } from '../services/teacherFacing.js'
 import { validateFilename } from '../middleware/fileSecurity.js'
@@ -519,55 +520,8 @@ router.delete('/:lessonId/students/:studentId/upload', async (req, res, next) =>
     }
 })
 
-// The Mark button submits all uploaded students together, so the worker sees
-// the complete queued set when it chooses OCR batch sizes. One student works
-// through this same route.
-router.post('/:lessonId/mark-students', async (req, res, next) => {
-    const lessonId = Number(req.params.lessonId)
-    const teacherId = req.user.id
-    const studentIds = req.body?.studentIds
-    if (!Number.isSafeInteger(lessonId) || lessonId <= 0 ||
-        !Array.isArray(studentIds) || studentIds.length < 1 ||
-        studentIds.length > 200 ||
-        studentIds.some(id => !Number.isSafeInteger(id) || id <= 0) ||
-        new Set(studentIds).size !== studentIds.length) {
-        return res.status(400).json({ error: 'Provide 1 to 200 unique student IDs' })
-    }
-
-    try {
-        const scheme = await lessonDb.getOcrText(lessonId, teacherId)
-        if (!scheme) return res.status(404).json({ error: 'Lesson not found' })
-        if (!scheme.confirmed_question_text?.trim()) {
-            return res.status(409).json({ error: 'Confirm the question before submitting student work' })
-        }
-
-        const { jobs: rows, created } = await lessonDb.submitUploads(lessonId, teacherId, studentIds)
-        if (rows.length !== studentIds.length) {
-            throw new Error('Not all student marking jobs were created')
-        }
-
-        // Rows are already durable and recovery-eligible. If a send fails,
-        // the recovery scanner publishes it; the client must not resubmit.
-        for (const row of created ? rows : []) {
-            try {
-                await sendStudentMarkingRequest({
-                    jobId: row.job_id, teacherId, lessonId,
-                    studentId: row.student_id,
-                })
-                await markingJobDb.markPublished(row.job_id)
-            } catch (err) {
-                console.error(`Could not publish student marking job ${row.job_id}:`, err)
-            }
-        }
-
-        res.status(202).json({
-            ok: true,
-            jobs: rows.map(row => ({ jobId: row.job_id, studentId: row.student_id })),
-        })
-    } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message, studentId: err.studentId })
-        next(err)
-    }
-})
+// POST /lessons/:lessonId/mark-students -- see routes/markStudents.js.
+router.post('/:lessonId/mark-students',
+    makeMarkStudents({ lessonDb, markingJobDb, sendStudentMarkingRequest }))
 
 export default router

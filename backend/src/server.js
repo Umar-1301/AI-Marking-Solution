@@ -13,14 +13,15 @@ import reviewRoutes from './routes/review.js'
 import { startMarkSchemeConsumer } from './services/markSchemeConsumer.js'
 import { startStudentMarkingRecovery } from './services/studentMarkingRecovery.js'
 import config from './config/index.js'
-import { poolConnect } from './db/index.js'
+import { limitDb, poolConnect } from './db/index.js'
 import { testFlowId, traceMarkScheme } from './logging/markSchemeTrace.js'
 
 const app = express()
 
-// Trust the first hop proxy (Azure Container Apps ingress) so Express sees
-// the real client IP via X-Forwarded-For, rather than the proxy's address.
-app.set('trust proxy', 1)
+// How many proxies in front of us to trust, so req.ip is the client's IP from
+// X-Forwarded-For rather than a proxy's address. The IP limits depend on it
+// (config/index.js TRUST_PROXY_HOPS and IP_LIMITS_ENABLED).
+app.set('trust proxy', config.TRUST_PROXY_HOPS)
 
 app.use(helmet({
     contentSecurityPolicy: {
@@ -62,6 +63,14 @@ app.use((req, res, next) => {
     next()
 })
 
+// Off unless LOG_CLIENT_IP=true: shows which address Express takes as the
+// client's, to set TRUST_PROXY_HOPS before turning the IP limits on.
+if (config.LOG_CLIENT_IP) {
+    app.use('/auth', (req, _res, next) => {
+        console.log(`[client-ip] ip=${req.ip} x-forwarded-for=${req.get('x-forwarded-for') ?? ''}`)
+        next()
+    })
+}
 app.use('/auth', authRoutes)
 app.use('/classes', authenticate, inputSecurity, classRoutes)
 // The mark scheme job routes must be mounted before the general /lessons
@@ -82,6 +91,12 @@ try {
     await poolConnect
     startMarkSchemeConsumer()
     startStudentMarkingRecovery()
+    // Request limit rows older than a day (each subject's own expired rows go
+    // as it is checked; these are subjects not seen again). Hourly, and not
+    // holding the process open.
+    setInterval(() => {
+        limitDb.pruneExpired().catch(err => console.error(`Could not prune request limits: ${err.message}`))
+    }, 60 * 60 * 1000).unref()
     app.listen(config.PORT, () => {
         console.log(`Backend running on port ${config.PORT}`)
     })

@@ -6,6 +6,10 @@ import { dirname, join } from 'path'
 import { findByEmail, createUser, verifyPassword } from '../data/users.js'
 import { sanitiseString, MAX_STRING_LENGTH } from '../middleware/inputSecurity.js'
 import config from '../config/index.js'
+import { limitDb } from '../db/index.js'
+import { sendLimit } from '../middleware/rateLimit.js'
+import { LimitError, hashedSubject } from '../services/limits.js'
+import { makeLoginLimits } from '../services/loginLimits.js'
 
 const router = express.Router()
 
@@ -24,36 +28,14 @@ const COOKIE_OPTIONS = {
     path: '/',
 }
 
-// ─── Login attempt tracking ───────────────────────────────────────────────────
-// In-memory store: emailKey → { attempts, lockedUntil }
-// Resets on server restart — sufficient for session-based brute-force protection.
-const loginAttempts = new Map()
-const MAX_LOGIN_ATTEMPTS = 5
-const LOCKOUT_MS = 15 * 60 * 1000 // 15 minutes
-
-function getAttemptRecord(emailKey) {
-    const record = loginAttempts.get(emailKey)
-    if (!record) return { attempts: 0, lockedUntil: null }
-    // If the lockout window has passed, treat as a fresh start
-    if (record.lockedUntil && Date.now() >= record.lockedUntil) {
-        loginAttempts.delete(emailKey)
-        return { attempts: 0, lockedUntil: null }
-    }
-    return record
-}
-
-function recordFailedAttempt(emailKey) {
-    const record = getAttemptRecord(emailKey)
-    const attempts = record.attempts + 1
-    loginAttempts.set(emailKey, {
-        attempts,
-        lockedUntil: attempts >= MAX_LOGIN_ATTEMPTS ? Date.now() + LOCKOUT_MS : null,
-    })
-}
-
-function clearAttempts(emailKey) {
-    loginAttempts.delete(emailKey)
-}
+// ─── Sign-up and sign-in limits (config/limits.js) ──────────────────────────
+// Counted in SQL, so they hold across backend replicas and restarts. Sign-in
+// is limited by the email (5 failed attempts in 15 minutes) and, with IP
+// limits on, by the network (30 in 15 minutes); sign-up by the network (20 an
+// hour). See config/index.js IP_LIMITS_ENABLED for why the network limits can
+// be off.
+const ipLimitsEnabled = () => config.IP_LIMITS_ENABLED
+const loginLimits = makeLoginLimits({ limitDb, ipLimitsEnabled })
 
 // Load blacklist once at startup into a Set for O(1) lookups
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -116,6 +98,12 @@ router.post('/signup', async (req, res, next) => {
         if (blacklist.has(password.toLowerCase())) {
             return res.status(400).json({ error: 'This password is too common. Please choose a more unique password.' })
         }
+        // Counted once a request has passed the checks above, so a teacher
+        // correcting a weak password doesn't use up the network's sign-ups.
+        if (ipLimitsEnabled()) {
+            const slot = await limitDb.consume('signup', hashedSubject('ip', req.ip))
+            if (!slot.allowed) return sendLimit(res, new LimitError('signup', slot.retryAfterSeconds))
+        }
         if (await findByEmail(email)) {
             return res.status(400).json({ error: 'Unable to create account. Please check your details.' })
         }
@@ -141,35 +129,28 @@ router.post('/login', async (req, res, next) => {
             return res.status(400).json({ error: 'Please enter a valid email address' })
         }
 
-        const emailKey = email.trim().toLowerCase()
-
-        // Check lockout before doing any expensive work
-        const attemptRecord = getAttemptRecord(emailKey)
-        if (attemptRecord.lockedUntil) {
-            return res.status(429).json({ error: 'Account temporarily locked. Please try again in 15 minutes.' })
-        }
+        // Every attempt takes a slot before any expensive work; a failure
+        // below keeps it, a success gives it back (services/loginLimits.js).
+        const begun = await loginLimits.begin(email, req.ip)
+        if (begun.blocked) return sendLimit(res, begun.blocked)
 
         // Passwords over 72 bytes cannot exist in the store (blocked at signup)
         // and bcrypt would silently truncate them — reject early to prevent DoS
         if (Buffer.byteLength(password, 'utf8') > 72) {
-            recordFailedAttempt(emailKey)
             return res.status(401).json({ error: 'Invalid email or password' })
         }
 
         const record = await findByEmail(email)
         if (!record) {
-            recordFailedAttempt(emailKey)
             return res.status(401).json({ error: 'Invalid email or password' })
         }
 
         const match = await verifyPassword(password, record.password_hash)
         if (!match) {
-            recordFailedAttempt(emailKey)
             return res.status(401).json({ error: 'Invalid email or password' })
         }
 
-        // Successful login — clear the failure counter
-        clearAttempts(emailKey)
+        await loginLimits.succeed(begun.attempt)
 
         const user = { id: record.id, name: record.name }
         const token = signToken(user)

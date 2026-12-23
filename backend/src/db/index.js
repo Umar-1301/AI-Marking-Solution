@@ -12,6 +12,7 @@ import {
     STUDENT_MARKING_RECOVERY_RESEND_SECONDS,
     STUDENT_OCR_RETRY_ENABLED,
 } from '../config/studentMarkingProcessing.js'
+import { LimitError, limitFor, teacherSubject } from '../services/limits.js'
 
 // Azure SQL connection pool. Authentication uses Entra ID through
 // DefaultAzureCredential by default: the Container App's managed identity in
@@ -117,6 +118,80 @@ async function inTransaction(work) {
         }
         throw err
     }
+}
+
+// ─── Request limits (config/limits.js, services/limits.js) ───────────────────
+// Takes one slot from a limit for a subject, inside the caller's transaction.
+// The subject's rows are counted under an update lock that is held until the
+// transaction ends, so two requests (two tabs, two backend replicas) can't
+// both take the last slot. Rows that have left the window are deleted, and
+// the request is recorded if there is room. Times are SQL Server's.
+// -> { allowed: true, eventId } | { allowed: false, retryAfterSeconds }
+async function takeLimitSlot(transaction, name, subject) {
+    const { max, windowSeconds } = limitFor(name)
+    const row = (await exec(transaction, `
+        DECLARE @now DATETIME2(3) = SYSUTCDATETIME();
+        DECLARE @windowStart DATETIME2(3) = DATEADD(SECOND, -@windowSeconds, @now);
+        DECLARE @used INT, @oldest DATETIME2(3), @eventId BIGINT = NULL;
+
+        SELECT @used = COUNT(CASE WHEN created_at > @windowStart THEN 1 END),
+               @oldest = MIN(CASE WHEN created_at > @windowStart THEN created_at END)
+        FROM dbo.request_limit_events WITH (UPDLOCK, HOLDLOCK)
+        WHERE limit_name = @name AND subject = @subject;
+
+        DELETE FROM dbo.request_limit_events
+        WHERE limit_name = @name AND subject = @subject AND created_at <= @windowStart;
+
+        IF @used < @max
+        BEGIN
+            INSERT INTO dbo.request_limit_events (limit_name, subject, created_at)
+            VALUES (@name, @subject, @now);
+            SET @eventId = SCOPE_IDENTITY();
+        END;
+
+        SELECT CONVERT(NVARCHAR(20), @eventId) AS event_id,
+               DATEDIFF(SECOND, @now, DATEADD(SECOND, @windowSeconds, @oldest)) AS retry_after_seconds;
+    `, [
+        textParam('name', 40, name), textParam('subject', 80, subject),
+        intParam('max', max), intParam('windowSeconds', windowSeconds),
+    ])).recordset[0]
+    return row.event_id
+        ? { allowed: true, eventId: row.event_id }
+        : { allowed: false, retryAfterSeconds: Math.max(1, row.retry_after_seconds ?? windowSeconds) }
+}
+
+export const limitDb = {
+    // One slot in its own transaction, for limits that aren't part of another
+    // write: the class and student routes, sign-up and sign-in. The AI-work
+    // limits are taken inside the transaction that queues the work (below).
+    consume: (name, subject) => inTransaction(transaction => takeLimitSlot(transaction, name, subject)),
+
+    // Gives back a slot whose request didn't happen. Only that subject's
+    // event under that limit can be removed.
+    refund: async (name, subject, eventId) => {
+        limitFor(name)
+        if (typeof eventId !== 'string' || !/^\d{1,19}$/.test(eventId)) return
+        await exec(pool, `
+            DELETE FROM dbo.request_limit_events
+            WHERE id = CAST(@eventId AS BIGINT) AND limit_name = @name AND subject = @subject
+        `, [textParam('eventId', 20, eventId), textParam('name', 40, name), textParam('subject', 80, subject)])
+    },
+
+    // Every slot a subject holds under a limit: a successful sign-in clears
+    // the email's failed attempts.
+    clear: async (name, subject) => {
+        limitFor(name)
+        await exec(pool, `
+            DELETE FROM dbo.request_limit_events WHERE limit_name = @name AND subject = @subject
+        `, [textParam('name', 40, name), textParam('subject', 80, subject)])
+    },
+
+    // Rows older than a day, left behind by subjects that weren't seen again
+    // (the longest window is an hour). Run on a timer (server.js).
+    pruneExpired: () => exec(pool, `
+        DELETE TOP (5000) FROM dbo.request_limit_events
+        WHERE created_at < DATEADD(DAY, -1, SYSUTCDATETIME())
+    `),
 }
 
 // Least-privilege application accessor for the teachers table.
@@ -230,6 +305,31 @@ const SQL_LESSON_SCHEME_FOR_REUSE = `
 // service (services/classFeedback.js), so the next request may take it over.
 export const CLASS_FEEDBACK_STALE_SECONDS = 150
 
+// The claim itself (lessonDb.claimClassFeedback): one conditional UPDATE
+// under an update lock. -> true when this request won it.
+async function claimClassFeedbackRow(e, lessonId, teacherId, hash, retry) {
+    return (await exec(e, `
+        UPDATE l SET class_feedback_status = N'generating',
+                     class_feedback_pending_hash = @hash,
+                     class_feedback_status_at = SYSUTCDATETIME()
+        FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
+        JOIN dbo.classes AS c ON c.id = l.class_id
+        WHERE l.id = @lessonId AND c.teacher_id = @teacherId
+          AND (@retry = 1 OR l.class_feedback_hash IS NULL OR l.class_feedback_hash <> @hash
+               OR l.class_feedback_text IS NULL)
+          AND (l.class_feedback_status IS NULL
+               OR l.class_feedback_pending_hash IS NULL
+               OR l.class_feedback_pending_hash <> @hash
+               OR (l.class_feedback_status = N'generating'
+                   AND l.class_feedback_status_at < DATEADD(SECOND, -@staleSeconds, SYSUTCDATETIME()))
+               OR (l.class_feedback_status = N'failed' AND @retry = 1))
+    `, [
+        intParam('lessonId', lessonId), intParam('teacherId', teacherId),
+        textParam('hash', 64, hash), intParam('retry', retry ? 1 : 0),
+        intParam('staleSeconds', CLASS_FEEDBACK_STALE_SECONDS),
+    ])).rowsAffected[0] === 1
+}
+
 export const lessonDb = {
     listLessons: async (teacherId, e = pool) =>
         (await exec(e, SQL_LIST_LESSONS, [
@@ -260,28 +360,28 @@ export const lessonDb = {
     // update lock, so of two tabs or two backend replicas only one wins. A
     // "generating" older than CLASS_FEEDBACK_STALE_SECONDS (longer than the
     // backend ever waits for the AI service) is taken over: its replica
-    // stopped. -> true when this request should call the model.
-    claimClassFeedback: async (lessonId, teacherId, hash, retry, e = pool) =>
-        (await exec(e, `
-            UPDATE l SET class_feedback_status = N'generating',
-                         class_feedback_pending_hash = @hash,
-                         class_feedback_status_at = SYSUTCDATETIME()
-            FROM dbo.lessons AS l WITH (UPDLOCK, HOLDLOCK)
-            JOIN dbo.classes AS c ON c.id = l.class_id
-            WHERE l.id = @lessonId AND c.teacher_id = @teacherId
-              AND (@retry = 1 OR l.class_feedback_hash IS NULL OR l.class_feedback_hash <> @hash
-                   OR l.class_feedback_text IS NULL)
-              AND (l.class_feedback_status IS NULL
-                   OR l.class_feedback_pending_hash IS NULL
-                   OR l.class_feedback_pending_hash <> @hash
-                   OR (l.class_feedback_status = N'generating'
-                       AND l.class_feedback_status_at < DATEADD(SECOND, -@staleSeconds, SYSUTCDATETIME()))
-                   OR (l.class_feedback_status = N'failed' AND @retry = 1))
-        `, [
-            intParam('lessonId', lessonId), intParam('teacherId', teacherId),
-            textParam('hash', 64, hash), intParam('retry', retry ? 1 : 0),
-            intParam('staleSeconds', CLASS_FEEDBACK_STALE_SECONDS),
-        ])).rowsAffected[0] === 1,
+    // stopped. A claim also takes a slot from the teacher's class feedback
+    // limit (config/limits.js classFeedback) in the same transaction; when
+    // there is none the claim is rolled back. Checks that can't claim (a poll
+    // while it generates, cached feedback) never touch the limit.
+    // -> { claimed: true } when this request should call the model,
+    //    { claimed: false } otherwise, with `limited` (a LimitError) when the
+    //    limit was the reason.
+    claimClassFeedback: async (lessonId, teacherId, hash, retry) => {
+        try {
+            return await inTransaction(async transaction => {
+                if (!await claimClassFeedbackRow(transaction, lessonId, teacherId, hash, retry)) {
+                    return { claimed: false }
+                }
+                const slot = await takeLimitSlot(transaction, 'classFeedback', teacherSubject(teacherId))
+                if (!slot.allowed) throw new LimitError('classFeedback', slot.retryAfterSeconds)
+                return { claimed: true }
+            })
+        } catch (err) {
+            if (err instanceof LimitError) return { claimed: false, limited: err }
+            throw err
+        }
+    },
 
     // Saves the points (JSON, services/classFeedback.js) only if this
     // generation still holds the claim: marks that changed meanwhile, or a
@@ -366,6 +466,12 @@ export const lessonDb = {
                 WHERE id = @lessonId AND session_submitted_at IS NULL
             `, [intParam('lessonId', lessonId)])
         }
+        // One slot from the teacher's marking limit (config/limits.js
+        // markingSubmit) for a submission that queues work, whatever its
+        // size. A repeat returned above without one; a refused submission
+        // rolls back, so nothing is queued and the session stays open.
+        const slot = await takeLimitSlot(transaction, 'markingSubmit', teacherSubject(teacherId))
+        if (!slot.allowed) throw new LimitError('markingSubmit', slot.retryAfterSeconds)
         const jobs = await markingJobDb.createQueuedBulk(teacherId, lessonId, studentIds, transaction)
         return { jobs, created: true }
     }),
@@ -374,7 +480,9 @@ export const lessonDb = {
     // (routes/retryMarking.js). The lesson row is locked through the
     // teacher's class, as in submitUploads, so two requests can't both queue.
     // refusalFor(row) -> reason or null decides eligibility from the saved
-    // result, its review, its upload and its latest job.
+    // result, its review, its upload and its latest job. An eligible essay
+    // takes a slot from the teacher's retry limit (config/limits.js
+    // markingRetry); with none left it throws a LimitError and queues nothing.
     // -> { notFound } | { refusal } | { jobId }
     queueMarkingRetry: async (lessonId, teacherId, studentId, refusalFor) => inTransaction(async transaction => {
         const lesson = (await exec(transaction, `
@@ -399,6 +507,8 @@ export const lessonDb = {
 
         const refusal = refusalFor(row)
         if (refusal) return { refusal }
+        const slot = await takeLimitSlot(transaction, 'markingRetry', teacherSubject(teacherId))
+        if (!slot.allowed) throw new LimitError('markingRetry', slot.retryAfterSeconds)
         const { job_id: jobId } = await markingJobDb.createQueued(teacherId, lessonId, studentId, transaction)
         return { jobId }
     }),
@@ -948,8 +1058,14 @@ export const markSchemeJobDb = {
               AND c.teacher_id = @teacherId
         `, [uuidParam('jobId', jobId), intParam('teacherId', teacherId)])).recordset[0],
 
-    markQueued: async (jobId, teacherId, etag) =>
-        (await exec(pool, `
+    // Queues an uploaded mark scheme, taking a slot from the teacher's mark
+    // scheme limit (config/limits.js markSchemeQueue) in the same
+    // transaction. With none left it throws a LimitError and the job stays
+    // waiting to be queued. Later attempts by the consumer take no slot.
+    // -> { queued: true, eventId } (the slot, refunded if the send fails) |
+    //    { queued: false } when the job wasn't waiting to be queued
+    markQueued: async (jobId, teacherId, etag) => inTransaction(async transaction => {
+        const updated = (await exec(transaction, `
             UPDATE dbo.mark_scheme_jobs
             SET status = N'queued', blob_etag = @etag,
                 queued_at = SYSUTCDATETIME(), updated_at = SYSUTCDATETIME(),
@@ -961,7 +1077,12 @@ export const markSchemeJobDb = {
             uuidParam('jobId', jobId), intParam('teacherId', teacherId),
             textParam('etag', 128, etag),
             intParam('resendSeconds', MARK_SCHEME_RECOVERY_RESEND_SECONDS),
-        ])).rowsAffected[0] === 1,
+        ])).rowsAffected[0] === 1
+        if (!updated) return { queued: false }
+        const slot = await takeLimitSlot(transaction, 'markSchemeQueue', teacherSubject(teacherId))
+        if (!slot.allowed) throw new LimitError('markSchemeQueue', slot.retryAfterSeconds)
+        return { queued: true, eventId: slot.eventId }
+    }),
 
     restorePending: async (jobId, teacherId) =>
         exec(pool, `
@@ -1263,6 +1384,22 @@ export const classDb = {
             intParam('teacherId', teacherId),
             intParam('classId', classId),
         ])).recordset[0],
+
+    // The caps (config/limits.js MAX_CLASSES_PER_TEACHER and
+    // MAX_STUDENTS_PER_CLASS) count under an update lock held until the
+    // transaction ends, so two requests can't both add the last one. Pass
+    // the transaction that does the insert.
+    countClassesForUpdate: async (teacherId, transaction) =>
+        (await exec(transaction, `
+            SELECT COUNT(*) AS total FROM dbo.classes WITH (UPDLOCK, HOLDLOCK)
+            WHERE teacher_id = @teacherId
+        `, [intParam('teacherId', teacherId)])).recordset[0].total,
+
+    countStudentsForUpdate: async (classId, transaction) =>
+        (await exec(transaction, `
+            SELECT COUNT(*) AS total FROM dbo.students WITH (UPDLOCK, HOLDLOCK)
+            WHERE class_id = @classId
+        `, [intParam('classId', classId)])).recordset[0].total,
 
     validateYear: async (yearId, e = pool) =>
         (await exec(e, `

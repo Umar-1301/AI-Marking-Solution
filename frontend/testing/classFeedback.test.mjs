@@ -39,8 +39,9 @@ test('the skills card lists the skills as sent, strongest first; anything unusab
 test('the panel asks again only while the takeaway is being prepared', () => {
   assert.equal(CLASS_FEEDBACK_CHECK_MS, 4000)
   assert.equal(classFeedbackCheckDelay('preparing'), 4000)
-  // Done, failed (Try again asks), or nothing to do until the page changes.
-  for (const status of ['complete', 'failed', 'insufficient', 'waiting', undefined, 'unknown']) {
+  // Done, failed or limited (Try again asks), or nothing to do until the
+  // page changes.
+  for (const status of ['complete', 'failed', 'limited', 'insufficient', 'waiting', undefined, 'unknown']) {
     assert.equal(classFeedbackCheckDelay(status), null, status)
   }
 })
