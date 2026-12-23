@@ -1,5 +1,6 @@
 import io
 import logging
+import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -57,7 +58,9 @@ class MarkSchemeLoggingTests(unittest.TestCase):
     def test_descriptor_text_stays_off_console_on_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             debug_path = Path(directory) / "descriptors.txt"
-            with patch.object(event_log, "_DESCRIPTOR_DEBUG_LOG_PATH", debug_path):
+            # The debug file is local only (LOCAL_CAPTURE_ENABLED), so on here.
+            with patch.object(event_log, "_DESCRIPTOR_DEBUG_LOG_PATH", debug_path), \
+                 patch.dict(os.environ, {"LOCAL_CAPTURE_ENABLED": "true"}):
                 with event_log.mark_scheme_log_context("job-1", "attempt-1"):
                     event_log.log_descriptor_validation_comparison(
                         question_number="1", ao="AO1", band="Level 1",

@@ -5,10 +5,14 @@ import os
 import re
 from datetime import datetime, timezone
 
+from observability.local_capture import local_capture_enabled
 from observability.raw_response_capture import RAW_DATA_DIR
 
 
 def record_batch_ocr_request(run_key: str, record: dict) -> None:
+    # Local only: nothing is written unless LOCAL_CAPTURE_ENABLED is "true".
+    if not local_capture_enabled():
+        return
     if not re.fullmatch(r"[A-Za-z0-9-]+", run_key):
         raise ValueError("Invalid local OCR run key")
     RAW_DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)

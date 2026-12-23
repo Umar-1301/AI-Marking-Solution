@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 import tempfile
 import unittest
@@ -12,6 +13,13 @@ from observability.raw_response_capture import (
 
 
 class RawResponseCaptureTests(unittest.TestCase):
+    # Capturing is local only (LOCAL_CAPTURE_ENABLED); these test it switched
+    # on. testing/test_local_capture.py checks it is off by default.
+    def setUp(self):
+        patcher = patch.dict(os.environ, {"LOCAL_CAPTURE_ENABLED": "true"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_saves_structured_and_raw_student_ocr_before_processing(self):
         structured = {
             "handwritten_work": "Student answer",
