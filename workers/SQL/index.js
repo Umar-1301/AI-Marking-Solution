@@ -1,4 +1,5 @@
 import sql from 'mssql'
+import { POOL_SETTINGS, connectWithRetry } from './connect.js'
 import {
     MARKING_BATCH_TIMEOUT_MS,
     MARKING_LEASE_SECONDS,
@@ -50,7 +51,7 @@ const dbConfig = sqlUser
             trustServerCertificate: true,
         },
         connectionTimeout: 30000,
-        pool: { max: 10, min: 0, idleTimeoutMillis: 30000 },
+        pool: POOL_SETTINGS,
     }
     : {
         server: sqlServer,
@@ -61,11 +62,13 @@ const dbConfig = sqlUser
             trustServerCertificate: false,
         },
         connectionTimeout: 30000,
-        pool: { max: 10, min: 0, idleTimeoutMillis: 30000 },
+        pool: POOL_SETTINGS,
     }
 
 export const pool = new sql.ConnectionPool(dbConfig)
-export const poolConnect = pool.connect()
+// The first connection, retried while a paused Azure SQL serverless database
+// resumes; later connections wait in the pool (SQL/connect.js).
+export const poolConnect = connectWithRetry(() => pool.connect())
 
 // Parameter descriptors keep every query explicitly typed. This prevents the
 // driver or SQL Server from guessing types and preserves Unicode input.
@@ -822,6 +825,20 @@ export const modelMarkingJobDb = {
               AND (recovery_enqueued_at IS NULL OR recovery_enqueued_at <=
                    DATEADD(SECOND, -@resendSeconds, SYSUTCDATETIME()))
         `, [intParam('resendSeconds', MODEL_MARKING_RECOVERY_RESEND_SECONDS)])).recordset,
+
+    // True while any job is one the after-OCR recovery scan looks after
+    // (postOcrMarking.js): marking queued or in progress after OCR, or failed
+    // with its dead-letter still to send. The scan stops when this is false,
+    // so an idle app sends SQL nothing.
+    hasUnfinishedJobs: async () =>
+        (await exec(pool, `
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM dbo.marking_jobs
+                WHERE ocr_id IS NOT NULL
+                  AND (status IN (N'marking_queued', N'marking')
+                       OR (status = N'failed' AND marking_dlq_pending = 1))
+            ) THEN 1 ELSE 0 END AS unfinished
+        `)).recordset[0].unfinished === 1,
 
     markPublished: async jobId =>
         exec(pool, `

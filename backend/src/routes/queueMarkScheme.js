@@ -8,6 +8,9 @@
 // fails, the job goes back to waiting and the slot is given back. A job
 // already on its way is answered without a slot.
 //
+// A queued job wakes the mark scheme recovery scan (wakeRecovery), which runs
+// only while there is unfinished work (services/workScanner.js).
+//
 // Database, Blob and queue access are passed in so the handler can be tested
 // without SQL, Blob storage or Service Bus (backend/testing/queueMarkScheme.test.mjs).
 import { FileRejectedError, checkDeclaredFile } from '../services/fileChecks.js'
@@ -18,7 +21,8 @@ import { testFlowId, traceMarkScheme } from '../logging/markSchemeTrace.js'
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const ON_ITS_WAY = new Set(['queued', 'processing', 'ocr', 'complete'])
 
-export function makeQueueMarkScheme({ markSchemeJobDb, getMarkSchemeProperties, sendMarkSchemeRequest, limitDb }) {
+export function makeQueueMarkScheme({ markSchemeJobDb, getMarkSchemeProperties, sendMarkSchemeRequest, limitDb,
+                                     wakeRecovery = () => {} }) {
     return async function queueMarkScheme(req, res, next) {
         const { jobId } = req.params
         if (!UUID.test(jobId)) return res.status(400).json({ error: 'Invalid job ID' })
@@ -49,6 +53,7 @@ export function makeQueueMarkScheme({ markSchemeJobDb, getMarkSchemeProperties, 
 
             const queued = await markSchemeJobDb.markQueued(jobId, teacherId, properties.etag)
             if (!queued.queued) return res.status(409).json({ error: 'Job was already queued' })
+            wakeRecovery()
             try {
                 await sendMarkSchemeRequest(jobId)
                 traceMarkScheme('queued', { flow_id: testFlowId(req), job_id: jobId })

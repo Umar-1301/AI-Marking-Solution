@@ -13,6 +13,7 @@ import {
     STUDENT_OCR_RETRY_ENABLED,
 } from '../config/studentMarkingProcessing.js'
 import { LimitError, limitFor, teacherSubject } from '../services/limits.js'
+import { POOL_SETTINGS, connectWithRetry } from './connect.js'
 
 // Azure SQL connection pool. Authentication uses Entra ID through
 // DefaultAzureCredential by default: the Container App's managed identity in
@@ -39,7 +40,7 @@ const dbConfig = (config.SQL_USER && config.SQL_PASSWORD)
             trustServerCertificate: true,
         },
         connectionTimeout: 30000,
-        pool: { max: 10, min: 0, idleTimeoutMillis: 30000 },
+        pool: POOL_SETTINGS,
     }
     : {
         server: config.SQL_SERVER,
@@ -51,12 +52,14 @@ const dbConfig = (config.SQL_USER && config.SQL_PASSWORD)
         },
         connectionTimeout: 30000,
         // Keeping no idle connections open allows an Azure SQL serverless database
-        // to auto-pause when the application is quiet.
-        pool: { max: 10, min: 0, idleTimeoutMillis: 30000 },
+        // to auto-pause when the application is quiet; a request after a pause
+        // waits while it resumes (db/connect.js POOL_SETTINGS).
+        pool: POOL_SETTINGS,
     }
 
 export const pool = new sql.ConnectionPool(dbConfig)
-export const poolConnect = pool.connect()
+// The first connection, retried while a paused database resumes (db/connect.js).
+export const poolConnect = connectWithRetry(() => pool.connect())
 
 // Parameter descriptors keep every query explicitly typed. This prevents the
 // driver or SQL Server from guessing types and preserves Unicode input.
@@ -160,11 +163,27 @@ async function takeLimitSlot(transaction, name, subject) {
         : { allowed: false, retryAfterSeconds: Math.max(1, row.retry_after_seconds ?? windowSeconds) }
 }
 
+// Rows older than a day are pruned at most once an hour, and only when a
+// limit is being checked anyway: no timer, so an idle app sends SQL nothing
+// and the database can pause (services/workScanner.js explains why).
+const PRUNE_EVERY_MS = 60 * 60 * 1000
+let lastPrunedAt = 0
+
+function pruneWhenDue() {
+    if (Date.now() - lastPrunedAt < PRUNE_EVERY_MS) return
+    lastPrunedAt = Date.now()
+    limitDb.pruneExpired().catch(err => console.error(`Could not prune request limits: ${err.message}`))
+}
+
 export const limitDb = {
     // One slot in its own transaction, for limits that aren't part of another
     // write: the class and student routes, sign-up and sign-in. The AI-work
     // limits are taken inside the transaction that queues the work (below).
-    consume: (name, subject) => inTransaction(transaction => takeLimitSlot(transaction, name, subject)),
+    consume: async (name, subject) => {
+        const slot = await inTransaction(transaction => takeLimitSlot(transaction, name, subject))
+        pruneWhenDue()
+        return slot
+    },
 
     // Gives back a slot whose request didn't happen. Only that subject's
     // event under that limit can be removed.
@@ -187,7 +206,7 @@ export const limitDb = {
     },
 
     // Rows older than a day, left behind by subjects that weren't seen again
-    // (the longest window is an hour). Run on a timer (server.js).
+    // (the longest window is an hour). Run by pruneWhenDue above.
     pruneExpired: () => exec(pool, `
         DELETE TOP (5000) FROM dbo.request_limit_events
         WHERE created_at < DATEADD(DAY, -1, SYSUTCDATETIME())
@@ -1020,6 +1039,19 @@ export const markingJobDb = {
                    DATEADD(SECOND, -@resendSeconds, SYSUTCDATETIME()))
         `, [intParam('maxAttempts', STUDENT_MARKING_MAX_ATTEMPTS),
             intParam('resendSeconds', STUDENT_MARKING_RECOVERY_RESEND_SECONDS)])).recordset,
+
+    // True while any job is one this recovery scan looks after
+    // (services/studentMarkingRecovery.js): queued, processing, or marking
+    // without an OCR id. The worker's scan looks after the rest. The scan
+    // stops when this is false, so an idle app sends SQL nothing.
+    hasUnfinishedJobs: async () =>
+        (await exec(pool, `
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM dbo.marking_jobs
+                WHERE status IN (N'queued', N'processing')
+                   OR (status = N'marking' AND ocr_id IS NULL)
+            ) THEN 1 ELSE 0 END AS unfinished
+        `)).recordset[0].unfinished === 1,
 }
 
 export const markSchemeJobDb = {
@@ -1271,6 +1303,16 @@ export const markSchemeJobDb = {
         `, [
             intParam('resendSeconds', MARK_SCHEME_RECOVERY_RESEND_SECONDS),
         ])).recordset,
+
+    // True while any job is one the recovery scan looks after
+    // (services/markSchemeConsumer.js): queued, processing or in OCR. The
+    // scan stops when this is false, so an idle app sends SQL nothing.
+    hasUnfinishedJobs: async () =>
+        (await exec(pool, `
+            SELECT CASE WHEN EXISTS (
+                SELECT 1 FROM dbo.mark_scheme_jobs WHERE status IN (N'queued', N'processing', N'ocr')
+            ) THEN 1 ELSE 0 END AS unfinished
+        `)).recordset[0].unfinished === 1,
 
     completeWithLesson: async (jobId, attemptId, job, file, ocrResult) =>
         inTransaction(async (transaction) => {

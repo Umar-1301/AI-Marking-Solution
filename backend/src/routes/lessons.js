@@ -21,6 +21,7 @@ import {
     studentUploadBlobName,
 } from '../services/blobService.js'
 import { sendStudentMarkingRequest } from '../services/queueService.js'
+import { wakeStudentMarkingRecovery } from '../services/studentMarkingRecovery.js'
 import { selectedDescriptorThreads } from '../services/descriptorThreadMap.js'
 import { checkStudentUploadPages, FileRejectedError } from '../services/fileChecks.js'
 
@@ -297,7 +298,8 @@ router.put('/:lessonId/results/:studentId/mark',
 
 // POST /lessons/:lessonId/results/:studentId/retry -- see routes/retryMarking.js.
 router.post('/:lessonId/results/:studentId/retry',
-    retryMarkingRoute({ lessonDb, markingJobDb, sendStudentMarkingRequest }))
+    retryMarkingRoute({ lessonDb, markingJobDb, sendStudentMarkingRequest,
+                        wakeRecovery: wakeStudentMarkingRecovery }))
 
 // GET /lessons/:lessonId/result_presence/:studentId — true/false check for
 // whether a marking result already exists for this student in this lesson.
@@ -522,6 +524,7 @@ router.delete('/:lessonId/students/:studentId/upload', async (req, res, next) =>
 
 // POST /lessons/:lessonId/mark-students -- see routes/markStudents.js.
 router.post('/:lessonId/mark-students',
-    makeMarkStudents({ lessonDb, markingJobDb, sendStudentMarkingRequest }))
+    makeMarkStudents({ lessonDb, markingJobDb, sendStudentMarkingRequest,
+                       wakeRecovery: wakeStudentMarkingRecovery }))
 
 export default router

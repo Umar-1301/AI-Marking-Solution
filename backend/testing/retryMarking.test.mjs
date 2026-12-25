@@ -14,9 +14,10 @@ const EARLIER = {
 // Teacher 1 owns lesson 9, where student 3 has a marked essay. The fake
 // applies the route's refusal rule to the row, as the SQL transaction does.
 function deps({ row = EARLIER, publish = async () => {}, limited = null } = {}) {
-    const calls = { queued: [], published: [], markedPublished: [] }
+    const calls = { queued: [], published: [], markedPublished: [], woken: 0 }
     return {
         calls,
+        wakeRecovery: () => { calls.woken += 1 },
         lessonDb: {
             queueMarkingRetry: async (lessonId, teacherId, studentId, refusalFor) => {
                 if (lessonId !== 9 || teacherId !== 1 || studentId !== 3 || !row) return { notFound: true }
@@ -60,6 +61,12 @@ test('an Earlier mark essay is queued again with its uploaded file and published
     assert.deepEqual(calls.queued, [{ lessonId: 9, teacherId: 1, studentId: 3 }])
     assert.deepEqual(calls.published, [{ jobId: 'job-1', teacherId: 1, lessonId: 9, studentId: 3 }])
     assert.deepEqual(calls.markedPublished, ['job-1'])
+})
+
+test('a queued retry wakes the marking recovery scan; a refused one does not', async () => {
+    assert.equal((await call()).calls.woken, 1)
+    assert.equal((await call({ row: { ...EARLIER, latest_status: 'queued' } })).calls.woken, 0)
+    assert.equal((await call({ limited: new LimitError('markingRetry', 60) })).calls.woken, 0)
 })
 
 test('with no retries left this hour: 429 with when to try again, and nothing queued or sent', async () => {

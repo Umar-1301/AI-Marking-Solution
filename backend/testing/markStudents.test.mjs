@@ -9,9 +9,10 @@ import { LimitError } from '../src/services/limits.js'
 // Teacher 1 owns lesson 9 with its question confirmed. submitUploads is
 // whatever the test needs it to be.
 function deps({ submitUploads } = {}) {
-    const calls = { submitted: [], published: [] }
+    const calls = { submitted: [], published: [], woken: 0 }
     return {
         calls,
+        wakeRecovery: () => { calls.woken += 1 },
         lessonDb: {
             getOcrText: async (lessonId, teacherId) =>
                 lessonId === 9 && teacherId === 1 ? { confirmed_question_text: 'Question' } : undefined,
@@ -51,6 +52,22 @@ test('a class of up to 100 is queued and every job is sent', async () => {
     assert.equal(res.statusCode, 202)
     assert.equal(res.body.jobs.length, 100)
     assert.equal(d.calls.published.length, 100)
+})
+
+test('queueing work wakes the marking recovery scan; a repeat or a refusal does not', async () => {
+    const queued = deps()
+    await submit(queued, [1, 2])
+    assert.equal(queued.calls.woken, 1)
+
+    const repeat = deps({ submitUploads: studentIds => ({
+        created: false, jobs: studentIds.map(id => ({ job_id: `job-${id}`, student_id: id })),
+    }) })
+    await submit(repeat, [1, 2])
+    assert.equal(repeat.calls.woken, 0)
+
+    const limited = deps({ submitUploads: () => { throw new LimitError('markingSubmit', 60) } })
+    await submit(limited, [1])
+    assert.equal(limited.calls.woken, 0)
 })
 
 test('more than 100 students in one submission is refused before anything is queued', async () => {

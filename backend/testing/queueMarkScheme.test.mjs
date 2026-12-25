@@ -11,9 +11,10 @@ const JOB = { job_id: JOB_ID, status: 'awaiting_upload', blob_name: 'schemes/1/j
               file_name: 'scheme.pdf', mime_type: 'application/pdf' }
 
 function deps({ job = JOB, markQueued, send } = {}) {
-    const calls = { queued: [], sent: [], restored: [], refunded: [] }
+    const calls = { queued: [], sent: [], restored: [], refunded: [], woken: 0 }
     return {
         calls,
+        wakeRecovery: () => { calls.woken += 1 },
         markSchemeJobDb: {
             findOwned: async (jobId, teacherId) => (jobId === JOB_ID && teacherId === 1 ? job : undefined),
             markQueued: async (jobId, teacherId, etag) => {
@@ -53,6 +54,15 @@ test('an uploaded mark scheme is queued and sent once', async () => {
     assert.deepEqual(d.calls.queued, [[JOB_ID, 1, 'etag-1']])
     assert.deepEqual(d.calls.sent, [JOB_ID])
     assert.deepEqual(d.calls.refunded, [])
+})
+
+test('a queued mark scheme wakes the mark scheme recovery scan; one already on its way does not', async () => {
+    const queued = deps()
+    await queue(queued)
+    assert.equal(queued.calls.woken, 1)
+    const onItsWay = deps({ job: { ...JOB, status: 'processing' } })
+    await queue(onItsWay)
+    assert.equal(onItsWay.calls.woken, 0)
 })
 
 test('with no mark schemes left this hour: 429 with when to try again, and nothing sent', async () => {

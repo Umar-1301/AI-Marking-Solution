@@ -88,7 +88,11 @@ try {
         return { jobId, ocrId, studentId }
     }
 
+    // The after-OCR recovery scan runs only while this is true
+    // (utils/workScanner.js), so an idle worker sends SQL nothing.
+    assert.equal(await workerDb.modelMarkingJobDb.hasUnfinishedJobs(), false, 'no after-OCR work yet')
     const success = await handoff(student1)
+    assert.equal(await workerDb.modelMarkingJobDb.hasUnfinishedJobs(), true, 'marking queued after OCR')
     await workerDb.modelMarkingJobDb.markPublished(success.jobId)
     assert.deepEqual(await workerDb.modelMarkingJobDb.reserveRecovery(), [])
     await backendDb.markingJobDb.recoverExpiredAttempts()
@@ -204,9 +208,15 @@ try {
     assert.equal(await workerDb.modelMarkingJobDb.markExhausted(exhausted.jobId), true)
     assert.equal((await workerDb.modelMarkingJobDb.getState(exhausted.jobId))
         .marking_dlq_pending, true)
+    await appPool.request().input('jobId', sql.UniqueIdentifier, exhausted.jobId).query(`
+        UPDATE dbo.marking_jobs SET status = N'complete' WHERE job_id <> @jobId`)
+    assert.equal(await workerDb.modelMarkingJobDb.hasUnfinishedJobs(), true,
+        'a failed job with its dead-letter still to send is unfinished')
     await workerDb.modelMarkingJobDb.acknowledgeDeadLetter(exhausted.jobId)
     assert.equal((await workerDb.modelMarkingJobDb.getState(exhausted.jobId))
         .marking_dlq_pending, false)
+    assert.equal(await workerDb.modelMarkingJobDb.hasUnfinishedJobs(), false,
+        'everything finished: the scan stops')
     console.log('Post-OCR marking SQL integration passed.')
 } finally {
     await Promise.allSettled([workerPool?.close(), backendPool?.close(), appPool?.close()])

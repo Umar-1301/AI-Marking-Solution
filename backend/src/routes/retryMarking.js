@@ -36,7 +36,7 @@ export function retryRefusal(row) {
     return null
 }
 
-export function makeRetryMarking({ lessonDb, markingJobDb, sendStudentMarkingRequest }) {
+export function makeRetryMarking({ lessonDb, markingJobDb, sendStudentMarkingRequest, wakeRecovery = () => {} }) {
     return async function retryMarking(req, res, next) {
         try {
             const lessonId = Number.parseInt(req.params.lessonId, 10)
@@ -54,6 +54,8 @@ export function makeRetryMarking({ lessonDb, markingJobDb, sendStudentMarkingReq
             const queued = await lessonDb.queueMarkingRetry(lessonId, teacherId, studentId, retryRefusal)
             if (queued.notFound) return res.status(404).json({ error: 'No marked essay for this student' })
             if (queued.refusal) return res.status(409).json({ error: queued.refusal })
+            // The marking recovery scan runs only while there is unfinished work.
+            wakeRecovery()
 
             // The job row is already durable and due for recovery, as bulk
             // marking's are: if this send fails, the recovery scan publishes it.

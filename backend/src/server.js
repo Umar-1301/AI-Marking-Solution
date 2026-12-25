@@ -13,7 +13,7 @@ import reviewRoutes from './routes/review.js'
 import { startMarkSchemeConsumer } from './services/markSchemeConsumer.js'
 import { startStudentMarkingRecovery } from './services/studentMarkingRecovery.js'
 import config from './config/index.js'
-import { limitDb, poolConnect } from './db/index.js'
+import { poolConnect } from './db/index.js'
 import { testFlowId, traceMarkScheme } from './logging/markSchemeTrace.js'
 
 const app = express()
@@ -91,12 +91,6 @@ try {
     await poolConnect
     startMarkSchemeConsumer()
     startStudentMarkingRecovery()
-    // Request limit rows older than a day (each subject's own expired rows go
-    // as it is checked; these are subjects not seen again). Hourly, and not
-    // holding the process open.
-    setInterval(() => {
-        limitDb.pruneExpired().catch(err => console.error(`Could not prune request limits: ${err.message}`))
-    }, 60 * 60 * 1000).unref()
     app.listen(config.PORT, () => {
         console.log(`Backend running on port ${config.PORT}`)
     })

@@ -8,13 +8,16 @@
 // refused one queues nothing and is answered 429 with when to try again. A
 // repeated submission returns its existing jobs without a slot.
 //
+// Queued work wakes the marking recovery scan (wakeRecovery), which runs only
+// while there is unfinished work (services/workScanner.js).
+//
 // Database and queue access are passed in so the handler can be tested
 // without SQL or Service Bus (backend/testing/markStudents.test.mjs).
 import { MAX_STUDENTS_PER_SUBMISSION } from '../config/limits.js'
 import { LimitError } from '../services/limits.js'
 import { sendLimit } from '../middleware/rateLimit.js'
 
-export function makeMarkStudents({ lessonDb, markingJobDb, sendStudentMarkingRequest }) {
+export function makeMarkStudents({ lessonDb, markingJobDb, sendStudentMarkingRequest, wakeRecovery = () => {} }) {
     return async function markStudents(req, res, next) {
         const lessonId = Number(req.params.lessonId)
         const teacherId = req.user.id
@@ -38,6 +41,7 @@ export function makeMarkStudents({ lessonDb, markingJobDb, sendStudentMarkingReq
             if (rows.length !== studentIds.length) {
                 throw new Error('Not all student marking jobs were created')
             }
+            if (created) wakeRecovery()
 
             // Rows are already durable and recovery-eligible. If a send fails,
             // the recovery scanner publishes it; the client must not resubmit.

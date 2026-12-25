@@ -5,6 +5,7 @@ import { getMarkFromOcrText } from './services/aiService.js'
 import { sanitizeAIResult } from './utils/sanitize.js'
 import { resolveScheme, resolveThreadExtraction } from './utils/markingContext.js'
 import { logInfo } from './logging/workerLogger.js'
+import { makeWorkScanner } from './utils/workScanner.js'
 import {
     MARKING_MODEL_CONCURRENCY,
     MODEL_MARKING_CAPACITY_WAIT_MS,
@@ -25,6 +26,8 @@ function trace(jobId, stage, status, extra = '') {
 }
 
 export async function sendModelMarkingRequest(jobId, markingAttemptCount) {
+    // Work handed on after OCR: its recovery should be running.
+    recovery.wake()
     await sender.sendMessages({
         body: { jobId },
         contentType: 'application/json',
@@ -144,6 +147,7 @@ async function runAttempt(job, attemptId, deadlineAt) {
 }
 
 async function handleMessage(receiver, message) {
+    recovery.wake()
     const jobId = message.body?.jobId
     if (typeof jobId !== 'string' ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(jobId)) {
@@ -254,32 +258,38 @@ async function handleMessage(receiver, message) {
     }
 }
 
-let scanning = false
+// Recovery for marking after OCR: puts back attempts whose lease expired (the
+// worker stopped mid-job, e.g. on a restart or deploy) and resends queue
+// messages that were lost. -> true while unfinished after-OCR work remains.
 async function scanRecovery() {
-    if (scanning) return
-    scanning = true
-    try {
-        const recovered = await modelMarkingJobDb.recoverExpired()
-        if (recovered.rowsAffected[0]) {
-            logInfo(`[STUDENT] stage=marking_recovery status=expired count=${recovered.rowsAffected[0]}`)
-        }
-        const rows = await modelMarkingJobDb.reserveRecovery()
-        for (const row of rows) {
-            try {
-                await sendModelMarkingRequest(row.job_id, row.marking_attempt_count)
-                await modelMarkingJobDb.markPublished(row.job_id)
-                trace(row.job_id, 'marking_recovery', 'republished',
-                    `sql_status=${row.status} completed_tries=${row.marking_attempt_count}`)
-            } catch (err) {
-                trace(row.job_id, 'marking_recovery', 'publish_failed', `error=${err.message}`)
-            }
-        }
-    } catch (err) {
-        logInfo(`[STUDENT] stage=marking_recovery status=scan_failed error=${err.message}`)
-    } finally {
-        scanning = false
+    const recovered = await modelMarkingJobDb.recoverExpired()
+    if (recovered.rowsAffected[0]) {
+        logInfo(`[STUDENT] stage=marking_recovery status=expired count=${recovered.rowsAffected[0]}`)
     }
+    const rows = await modelMarkingJobDb.reserveRecovery()
+    for (const row of rows) {
+        try {
+            await sendModelMarkingRequest(row.job_id, row.marking_attempt_count)
+            await modelMarkingJobDb.markPublished(row.job_id)
+            trace(row.job_id, 'marking_recovery', 'republished',
+                `sql_status=${row.status} completed_tries=${row.marking_attempt_count}`)
+        } catch (err) {
+            trace(row.job_id, 'marking_recovery', 'publish_failed', `error=${err.message}`)
+        }
+    }
+    return modelMarkingJobDb.hasUnfinishedJobs()
 }
+
+// The recovery runs only while there is unfinished work (utils/workScanner.js):
+// it starts with the worker, when marking is handed on after OCR
+// (sendModelMarkingRequest) and when a message arrives, and stops when no
+// after-OCR job is unfinished, so an idle app sends SQL nothing and the
+// database can pause.
+const recovery = makeWorkScanner({
+    scan: scanRecovery,
+    intervalMs: MODEL_MARKING_RECOVERY_SCAN_MS,
+    onError: err => logInfo(`[STUDENT] stage=marking_recovery status=scan_failed error=${err.message}`),
+})
 
 export function startPostOcrMarkingWorker() {
     const receiver = serviceBusClient.createReceiver(QUEUE_NAME, {
@@ -293,8 +303,7 @@ export function startPostOcrMarkingWorker() {
     }, { autoCompleteMessages: false,
         maxConcurrentCalls: MODEL_MARKING_RECEIVER_CONCURRENCY })
 
-    void scanRecovery()
-    setInterval(scanRecovery, MODEL_MARKING_RECOVERY_SCAN_MS).unref()
+    recovery.wake()
     logInfo(`[STUDENT] stage=marking_queue status=subscribed queue=${QUEUE_NAME} per_teacher_slots=${MARKING_MODEL_CONCURRENCY} receive_handlers=${MODEL_MARKING_RECEIVER_CONCURRENCY} max_tries=${MODEL_MARKING_MAX_ATTEMPTS}`)
     return receiver
 }

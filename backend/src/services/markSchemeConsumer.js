@@ -7,6 +7,7 @@ import { downloadMarkScheme } from './markSchemeBlobService.js'
 import { getOcrFromAI } from './aiService.js'
 import { sanitiseOcrText } from '../middleware/inputSecurity.js'
 import { traceMarkScheme } from '../logging/markSchemeTrace.js'
+import { makeWorkScanner } from './workScanner.js'
 import {
     MARK_SCHEME_HEARTBEAT_MS,
     MARK_SCHEME_MAX_ATTEMPTS,
@@ -123,6 +124,8 @@ async function settle(receiver, message, action) {
 }
 
 async function handleMessage(receiver, message) {
+    // A message means mark scheme work exists, so recovery should be running.
+    recovery.wake()
     const jobId = message.body?.jobId
     if (typeof jobId !== 'string') {
         console.error('Mark scheme message has no job ID')
@@ -206,31 +209,41 @@ async function handleMessage(receiver, message) {
     await settle(receiver, message, 'completeMessage')
 }
 
-let recoveryRunning = false
+// Recovery for mark scheme jobs: puts back attempts whose lease expired (the
+// backend stopped mid-job, e.g. on a restart or deploy), fails jobs that used
+// all their attempts, and resends queue messages lost after a job was queued.
+// -> true while unfinished mark scheme work remains.
 async function recoverMarkSchemeJobs() {
-    if (recoveryRunning) return
-    recoveryRunning = true
-    try {
-        await markSchemeJobDb.recoverExpiredAttempts()
-        await markSchemeJobDb.failExhaustedQueued()
-        const jobs = await markSchemeJobDb.reserveRecoveryJobs()
-        for (const { job_id: jobId } of jobs) {
-            try {
-                await sendMarkSchemeRequest(jobId)
-            } catch (err) {
-                // The reservation expires after one minute, so the next scan
-                // retries even if sending failed or this process crashed.
-                traceMarkScheme('requeue_failed', { job_id: jobId,
-                    error_type: err?.name ?? 'Error' })
-                console.error(`Could not requeue mark scheme job ${jobId}:`, err)
-            }
+    await markSchemeJobDb.recoverExpiredAttempts()
+    await markSchemeJobDb.failExhaustedQueued()
+    const jobs = await markSchemeJobDb.reserveRecoveryJobs()
+    for (const { job_id: jobId } of jobs) {
+        try {
+            await sendMarkSchemeRequest(jobId)
+        } catch (err) {
+            // The reservation expires after one minute, so the next scan
+            // retries even if sending failed or this process crashed.
+            traceMarkScheme('requeue_failed', { job_id: jobId,
+                error_type: err?.name ?? 'Error' })
+            console.error(`Could not requeue mark scheme job ${jobId}:`, err)
         }
-    } catch (err) {
-        console.error('Mark scheme recovery scan failed:', err)
-    } finally {
-        recoveryRunning = false
     }
+    return markSchemeJobDb.hasUnfinishedJobs()
 }
+
+// The recovery runs only while there is unfinished work
+// (services/workScanner.js): it starts with the consumer, when a mark scheme
+// is queued (wakeMarkSchemeRecovery) and when a message arrives, and stops
+// when no job is queued, processing or in OCR, so an idle app sends SQL
+// nothing and the database can pause.
+const recovery = makeWorkScanner({
+    scan: recoverMarkSchemeJobs,
+    intervalMs: MARK_SCHEME_RECOVERY_SCAN_MS,
+    onError: err => console.error('Mark scheme recovery scan failed:', err),
+})
+
+// Called when a mark scheme is queued (routes/queueMarkScheme.js).
+export const wakeMarkSchemeRecovery = () => recovery.wake()
 
 export function startMarkSchemeConsumer() {
     const receiver = serviceBusClient.createReceiver(MARK_SCHEME_QUEUE, {
@@ -246,7 +259,6 @@ export function startMarkSchemeConsumer() {
         maxConcurrentCalls: MARK_SCHEME_MAX_CONCURRENT,
     })
 
-    void recoverMarkSchemeJobs()
-    setInterval(recoverMarkSchemeJobs, MARK_SCHEME_RECOVERY_SCAN_MS).unref()
+    recovery.wake()
     return receiver
 }

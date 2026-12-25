@@ -6,6 +6,7 @@ import {
 import { sendMarkSchemeRequest } from '../services/queueService.js'
 import { FileRejectedError, checkDeclaredFile } from '../services/fileChecks.js'
 import { makeQueueMarkScheme } from './queueMarkScheme.js'
+import { wakeMarkSchemeRecovery } from '../services/markSchemeConsumer.js'
 
 const router = express.Router()
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -45,6 +46,7 @@ router.post('/', async (req, res, next) => {
 // POST /lessons/mark-scheme-jobs/:jobId/queue -- see routes/queueMarkScheme.js.
 router.post('/:jobId/queue', makeQueueMarkScheme({
     markSchemeJobDb, getMarkSchemeProperties, sendMarkSchemeRequest, limitDb,
+    wakeRecovery: wakeMarkSchemeRecovery,
 }))
 
 router.get('/:jobId', async (req, res, next) => {
