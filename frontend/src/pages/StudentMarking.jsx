@@ -686,12 +686,6 @@ function StudentMarking() {
         />
       </div>
 
-      {isCompact && students.length > 0 && (
-        <button type="button" className="mobile-camera-open" onClick={() => openCameraForStudent(students[cameraStudentIndex]?.id ?? students[0].id)} disabled={isMarkingRun}>
-          Open camera <span aria-hidden="true">→</span>
-        </button>
-      )}
-
       <div className="ms-ocr-box">
         <h3 className="ms-ocr-title">Mark Scheme</h3>
 
@@ -789,6 +783,14 @@ function StudentMarking() {
           <pre className="ms-ocr-text">{schemeData.ocr_text}</pre>
         )}
       </div>
+
+      {/* Phones and touch tablets: the camera opens from under the mark
+          scheme, once the teacher has read the levels. */}
+      {isCompact && students.length > 0 && (
+        <button type="button" className="mobile-camera-open" onClick={() => openCameraForStudent(students[cameraStudentIndex]?.id ?? students[0].id)} disabled={isMarkingRun}>
+          Open camera <span aria-hidden="true">→</span>
+        </button>
+      )}
 
       <div className="student-marking-list">
         {uploadLoadError && <p className="ms-ocr-error" role="alert">Could not restore saved uploads: {uploadLoadError}</p>}

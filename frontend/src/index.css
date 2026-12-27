@@ -4756,7 +4756,8 @@ body::after {
     justify-content: space-between;
     width: 100%;
     min-height: 52px;
-    margin: -18px 0 26px;
+    /* Under the mark scheme (its box keeps 28px below it), above the students. */
+    margin: 0 0 24px;
     padding: 10px 16px;
     border: 0;
     border-radius: 11px;
@@ -5164,8 +5165,16 @@ body::after {
   }
 }
 
+/* Mobile rules: utils/viewQueries.js. The look (1024px or less, or a touch
+   tablet) versus what only phones and touch tablets get (640px or less, or a
+   touch tablet): Feedback and Review use .page on desktop, so its 760px cap
+   stays on the phone and tablet rule. */
 @media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
   .page { max-width: 760px; padding: 24px 16px 64px; }
+  .mobile-submit-success { margin: 24px 16px; }
+}
+
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .sessions-page { max-width: 760px; padding: 24px 16px 64px; }
   .sessions-grid { grid-template-columns: 1fr; }
   .sessions-card { min-height: 104px; }
@@ -5174,7 +5183,6 @@ body::after {
   .student-mark-actions { min-width: 0; }
   .student-upload-buttons { width: 100%; }
   .student-upload-btn { min-height: 38px; }
-  .mobile-submit-success { margin: 24px 16px; }
 }
 
 .annotated-section-label {
@@ -6022,7 +6030,7 @@ body::after {
 
 /* Compact navigation: centred brand with a menu on the left. Keep this
    media condition aligned with hooks/useCompactView.js. */
-@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .header-inner {
     padding: 0 16px;
   }
@@ -6159,6 +6167,10 @@ body::after {
     transition-delay: 155ms;
   }
 
+  .mobile-header-menu[data-open="true"] .mobile-menu-link:nth-child(4) {
+    transition-delay: 195ms;
+  }
+
   .mobile-menu-link:hover,
   .mobile-menu-link.active {
     color: var(--accent-2);
@@ -6173,7 +6185,7 @@ body::after {
   }
 }
 
-@media (max-width: 640px) and (prefers-reduced-motion: reduce), (max-width: 1400px) and (any-pointer: coarse) and (prefers-reduced-motion: reduce) {
+@media (max-width: 1024px) and (prefers-reduced-motion: reduce), (max-width: 1400px) and (any-pointer: coarse) and (prefers-reduced-motion: reduce) {
   .mobile-header-menu,
   .mobile-menu-link,
   .home-previous-schemes-options,
@@ -6184,7 +6196,7 @@ body::after {
 }
 
 /* Keep the new marking session as the first content on compact Home. */
-@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .home-page {
     max-width: 760px;
     padding: 12px 16px 48px;
@@ -6332,7 +6344,7 @@ body::after {
 
 /* Page title rows (Back · title · action): let the title wrap rather than
    push the action button off a phone screen. */
-@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .marking-header {
     gap: 10px;
   }
@@ -6457,7 +6469,7 @@ body::after {
   display: none;
 }
 
-@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .needs-check-banner {
     flex-direction: column;
     align-items: stretch;
@@ -6466,7 +6478,11 @@ body::after {
   .needs-check-banner .review-entry-btn {
     text-align: center;
   }
+}
 
+/* Phones and touch tablets can't open Feedback (App.jsx DesktopOnlyRoute):
+   no "proceed" button, a note instead. */
+@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
   .marking-proceed-btn,
   .marking-check-count {
     display: none;

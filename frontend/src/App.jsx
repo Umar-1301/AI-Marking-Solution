@@ -4,6 +4,7 @@ import { BrowserRouter, Routes, Route, Navigate, NavLink, useNavigate } from 're
 import { AuthProvider, useAuth } from './context/AuthContext'
 import { useInactivityTimer } from './hooks/useInactivityTimer'
 import useCompactView from './hooks/useCompactView'
+import { mobileMenuLinks } from './utils/viewQueries'
 import InactivityModal from './components/InactivityModal'
 import Home from './pages/Home'
 import Login from './pages/Login'
@@ -63,6 +64,7 @@ function navigateWithTransition(navigate, to) {
 function Header() {
     const { user, logout } = useAuth()
     const navigate = useNavigate()
+    const isCompact = useCompactView()
     const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
     const headerRef = useRef(null)
     const menuButtonRef = useRef(null)
@@ -174,8 +176,13 @@ function Header() {
                     inert={!mobileMenuOpen}
                 >
                     <div className="mobile-menu-items">
-                        <NavLink to="/" end className="mobile-menu-link" onClick={handleNavClick('/', true)}>Home</NavLink>
-                        <NavLink to="/marking-sessions" className="mobile-menu-link" onClick={handleNavClick('/marking-sessions', true)}>Sessions</NavLink>
+                        {/* A narrow laptop window uses this menu too, and can open
+                            Create Class; phones and touch tablets can't
+                            (utils/viewQueries.js). */}
+                        {mobileMenuLinks(isCompact).map(link => (
+                            <NavLink key={link.to} to={link.to} end={link.end} className="mobile-menu-link"
+                                     onClick={handleNavClick(link.to, true)}>{link.label}</NavLink>
+                        ))}
                         <button type="button" className="mobile-menu-link mobile-menu-signout" onClick={handleMobileLogout}>Sign out</button>
                     </div>
                 </nav>
