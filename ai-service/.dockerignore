@@ -15,11 +15,30 @@ venv
 .mypy_cache
 .ruff_cache
 
+# The image holds only the code the service runs. Everything below is used
+# locally only.
+
 # Local test / dev artifacts
 samples
 *.csv
 chandra-response.json
 pyrightconfig.json
+
+# Testing, evaluation and experiments (and any test file outside testing/)
+testing
+**/test_*.py
+evaluation
+scripts
+run_specialist_experiment.py
+_probe_*
+
+# Data and data collection output. "raw data" holds pupils' work captured for
+# diagnosis (only with LOCAL_CAPTURE_ENABLED, observability/local_capture.py);
+# data/ holds the local exemplar store, which rag_service.py creates empty
+# when it's missing; the descriptor debug file is mark scheme diagnosis.
+raw data
+data
+observability/descriptor_validation_debug.txt
 
 # Git, IDE, OS
 .git

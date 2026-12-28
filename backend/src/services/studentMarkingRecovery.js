@@ -1,16 +1,26 @@
+// Recovery for student marking jobs: puts back attempts whose lease expired
+// (a worker stopped mid-job, e.g. on a restart or deploy), fails jobs that
+// used all their attempts, and resends queue messages that were lost after a
+// job was saved.
+//
+// It runs only while there is unfinished work (services/workScanner.js): it
+// starts when the backend starts and when marking or a retry is queued
+// (wakeStudentMarkingRecovery), scans every 15 seconds while any job it looks
+// after is unfinished, and stops when none are, so an idle app sends SQL
+// nothing and the database can pause.
 import { markingJobDb } from '../db/index.js'
 import {
     sendStudentMarkingRequest,
     sendStudentOcrRetryRequest,
 } from './queueService.js'
 import { STUDENT_MARKING_RECOVERY_SCAN_MS } from '../config/studentMarkingProcessing.js'
+import { makeWorkScanner } from './workScanner.js'
 
-let running = false
-
-async function scan() {
-    if (running) return
-    running = true
-    try {
+// One recovery pass. -> true while unfinished marking work remains.
+// Database and queue access are passed in so it can be tested without SQL or
+// Service Bus (backend/testing/studentMarkingRecovery.test.mjs).
+export function makeStudentMarkingScan({ markingJobDb, sendStudentMarkingRequest, sendStudentOcrRetryRequest }) {
+    return async function scan() {
         await markingJobDb.recoverExpiredAttempts()
         await markingJobDb.failExhaustedQueued()
         const jobs = await markingJobDb.reserveRecoveryJobs()
@@ -31,14 +41,21 @@ async function scan() {
                 console.error(`Could not republish student marking job ${job.job_id}:`, err)
             }
         }
-    } catch (err) {
-        console.error('Student marking recovery scan failed:', err)
-    } finally {
-        running = false
+        return markingJobDb.hasUnfinishedJobs()
     }
 }
 
+const recovery = makeWorkScanner({
+    scan: makeStudentMarkingScan({ markingJobDb, sendStudentMarkingRequest, sendStudentOcrRetryRequest }),
+    intervalMs: STUDENT_MARKING_RECOVERY_SCAN_MS,
+    onError: err => console.error('Student marking recovery scan failed:', err),
+})
+
+// Called when marking jobs are queued (routes/markStudents.js, retryMarking.js).
+export const wakeStudentMarkingRecovery = () => recovery.wake()
+
+// At startup: recovers anything left by a previous run, then keeps scanning
+// only while work remains.
 export function startStudentMarkingRecovery() {
-    void scan()
-    setInterval(scan, STUDENT_MARKING_RECOVERY_SCAN_MS).unref()
+    recovery.wake()
 }

@@ -1,17 +1,8 @@
 import { Fragment } from 'react'
+import DiffText from './DiffText'
 import { renderOcrText } from '../utils/renderOcrText'
 import { skillNames } from '../utils/lunaView'
 import { percentKept } from '../utils/wordDiff'
-
-// Kept words plain, new words underlined (<ins>), removed words struck
-// through (<del>): a shape difference as well as a colour one.
-function DiffText({ diff }) {
-  return diff.map((op, index) => op.type === 'same'
-    ? <Fragment key={index}>{op.text}</Fragment>
-    : op.type === 'cut'
-      ? <del key={index} className="luna-cut">{op.text}</del>
-      : <ins key={index} className="luna-add">{op.text}</ins>)
-}
 
 // The essay with one level's improvements applied as additions, numbered in
 // reading order, beside a list of the changes. improvements:

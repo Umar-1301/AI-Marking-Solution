@@ -72,6 +72,23 @@ BEGIN
 END;
 GO
 
+-- Sign-in with Microsoft Entra External ID: entra_oid is the teacher's Entra
+-- account id (the token's oid), set when their first Entra sign-in creates
+-- them (backend/src/db/index.js teacherDb.resolveEntraTeacher). An Entra
+-- teacher has no password here, so password_hash is NULL for them; teachers
+-- on the old password sign-in keep theirs.
+IF COL_LENGTH(N'dbo.teachers', N'entra_oid') IS NULL
+    ALTER TABLE dbo.teachers ADD entra_oid NVARCHAR(36) NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'UX_teachers_entra_oid'
+               AND object_id = OBJECT_ID(N'dbo.teachers'))
+    CREATE UNIQUE INDEX UX_teachers_entra_oid ON dbo.teachers (entra_oid) WHERE entra_oid IS NOT NULL;
+GO
+IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.teachers')
+           AND name = N'password_hash' AND is_nullable = 0)
+    ALTER TABLE dbo.teachers ALTER COLUMN password_hash NVARCHAR(100) NULL;
+GO
+
 /* ---- Classes & students --------------------------------------------------- */
 IF OBJECT_ID(N'dbo.classes', N'U') IS NULL
 BEGIN
@@ -105,7 +122,7 @@ BEGIN
         mark_scheme_mime_type NVARCHAR(100) NOT NULL,
         mark_scheme_ocr       INT           NULL,
         class_feedback_hash   NVARCHAR(64)  NULL,
-        class_feedback_text   NVARCHAR(350) NULL,
+        class_feedback_text   NVARCHAR(MAX) NULL,
         class_feedback_at     DATETIME2(3)  NULL,
         class_feedback_status NVARCHAR(16)  NULL,
         class_feedback_pending_hash NVARCHAR(64) NULL,
@@ -119,8 +136,13 @@ GO
 IF COL_LENGTH(N'dbo.lessons', N'class_feedback_hash') IS NULL
     ALTER TABLE dbo.lessons ADD class_feedback_hash NVARCHAR(64) NULL;
 GO
+-- class_feedback_text holds up to three class points as JSON
+-- (services/classFeedback.js); it was NVARCHAR(350) when it held one sentence.
 IF COL_LENGTH(N'dbo.lessons', N'class_feedback_text') IS NULL
-    ALTER TABLE dbo.lessons ADD class_feedback_text NVARCHAR(350) NULL;
+    ALTER TABLE dbo.lessons ADD class_feedback_text NVARCHAR(MAX) NULL;
+GO
+IF COL_LENGTH(N'dbo.lessons', N'class_feedback_text') <> -1
+    ALTER TABLE dbo.lessons ALTER COLUMN class_feedback_text NVARCHAR(MAX) NULL;
 GO
 IF COL_LENGTH(N'dbo.lessons', N'class_feedback_at') IS NULL
     ALTER TABLE dbo.lessons ADD class_feedback_at DATETIME2(3) NULL;
@@ -639,6 +661,47 @@ BEGIN
         CONSTRAINT UQ_review_blind_picks UNIQUE (lesson_id, student_id)
     );
 END;
+GO
+
+-- Request limits (backend/src/config/limits.js): one row per counted request,
+-- for a limit and who it is counted against (subject: "t:<teacher id>", or a
+-- keyed hash of an IP or email, never the IP or email itself). A limit is
+-- checked by counting its subject's rows inside the window under an update
+-- lock (backend/src/db/index.js takeLimitSlot). Rows outside the window are
+-- deleted as each subject is checked, and anything older than a day by
+-- limitDb.pruneExpired.
+IF OBJECT_ID(N'dbo.request_limit_events', N'U') IS NULL
+BEGIN
+    CREATE TABLE dbo.request_limit_events (
+        id         BIGINT        IDENTITY(1,1) NOT NULL
+            CONSTRAINT PK_request_limit_events PRIMARY KEY,
+        limit_name NVARCHAR(40)  NOT NULL,
+        subject    NVARCHAR(80)  NOT NULL,
+        created_at DATETIME2(3)  NOT NULL
+            CONSTRAINT DF_request_limit_events_created_at DEFAULT (SYSUTCDATETIME())
+    );
+END;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_request_limit_events_subject'
+               AND object_id = OBJECT_ID(N'dbo.request_limit_events'))
+    CREATE INDEX IX_request_limit_events_subject
+        ON dbo.request_limit_events (limit_name, subject, created_at);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_request_limit_events_created_at'
+               AND object_id = OBJECT_ID(N'dbo.request_limit_events'))
+    CREATE INDEX IX_request_limit_events_created_at ON dbo.request_limit_events (created_at);
+GO
+
+-- The class and student caps count a teacher's classes and a class's students
+-- under an update lock; these keep those counts (and their locks) to the one
+-- teacher or class.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_classes_teacher_id'
+               AND object_id = OBJECT_ID(N'dbo.classes'))
+    CREATE INDEX IX_classes_teacher_id ON dbo.classes (teacher_id);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_students_class_id'
+               AND object_id = OBJECT_ID(N'dbo.students'))
+    CREATE INDEX IX_students_class_id ON dbo.students (class_id);
 GO
 
 /* ============================================================================

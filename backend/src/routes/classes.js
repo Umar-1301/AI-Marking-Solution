@@ -1,8 +1,25 @@
 import express from 'express'
-import { classDb } from '../db/index.js'
+import config from '../config/index.js'
+import { MAX_CLASSES_PER_TEACHER, MAX_STUDENTS_PER_CLASS } from '../config/limits.js'
+import { classDb, limitDb } from '../db/index.js'
+import { makeRateLimit } from '../middleware/rateLimit.js'
 import { logClassStart, logClassCreated, logStudentsAdded, logClassDone, logClassFailed } from '../logging/classLogger.js'
 
 const router = express.Router()
+
+// Every write here is limited per teacher (config/limits.js), counted in SQL.
+const rateLimit = makeRateLimit({ consume: limitDb.consume, ipLimitsEnabled: () => config.IP_LIMITS_ENABLED })
+
+// The caps (config/limits.js): what a teacher is told, or null when there's room.
+export function classCapError(classCount) {
+    return classCount >= MAX_CLASSES_PER_TEACHER ? `You can have at most ${MAX_CLASSES_PER_TEACHER} classes.` : null
+}
+
+export function studentCapError(current, adding) {
+    if (current + adding <= MAX_STUDENTS_PER_CLASS) return null
+    const cap = `A class can have at most ${MAX_STUDENTS_PER_CLASS} students.`
+    return current > 0 ? `${cap} This one has ${current}.` : cap
+}
 
 const CLASS_NAME_MAX   = 100
 const STUDENT_NAME_MAX = 100
@@ -34,8 +51,10 @@ router.get('/:id/students', async (req, res, next) => {
     }
 })
 
-// POST /classes
-router.post('/', async (req, res, next) => {
+// POST /classes — create a class with its students, or add the students to the
+// teacher's class of that name. Counts against the class cap (a new class)
+// or the student cap (an existing one), under a lock in the same transaction.
+router.post('/', rateLimit('classCreate'), async (req, res, next) => {
     try {
         const { className, students } = req.body
         const teacherId = req.user.id
@@ -53,6 +72,12 @@ router.post('/', async (req, res, next) => {
         if (!Array.isArray(students) || students.length === 0) {
             logClassFailed(req, 'validation', 'At least one student is required')
             return res.status(400).json({ error: 'At least one student is required' })
+        }
+
+        const tooMany = studentCapError(0, students.length)
+        if (tooMany) {
+            logClassFailed(req, 'validation', 'Too many students')
+            return res.status(400).json({ error: tooMany })
         }
 
         const oversized = students.map(n => n.trim()).filter(n => n.length > STUDENT_NAME_MAX)
@@ -75,7 +100,11 @@ router.post('/', async (req, res, next) => {
             if (existing) {
                 classId = existing.id
                 isNew   = false
+                const capped = studentCapError(await classDb.countStudentsForUpdate(classId, client), students.length)
+                if (capped) return { capped }
             } else {
+                const capped = classCapError(await classDb.countClassesForUpdate(teacherId, client))
+                if (capped) return { capped }
                 const { id } = await classDb.insertClass(className.trim(), yearGroupId, teacherId, client)
                 classId = id
                 isNew   = true
@@ -103,6 +132,11 @@ router.post('/', async (req, res, next) => {
 
             return { conflict: false, classId, isNew, yearGroupId, added }
         })
+
+        if (result.capped) {
+            logClassFailed(req, 'cap', result.capped)
+            return res.status(409).json({ error: result.capped })
+        }
 
         if (result.conflict) {
             const names = result.conflicts.join(', ')
@@ -133,7 +167,7 @@ function ownedClass(classId, teacherId) {
 }
 
 // PATCH /classes/:id — rename a class (and re-derive year if it changes).
-router.patch('/:id', async (req, res, next) => {
+router.patch('/:id', rateLimit('classRename'), async (req, res, next) => {
     try {
         const { class_name: newName } = req.body
         if (!newName?.trim()) {
@@ -164,8 +198,9 @@ router.patch('/:id', async (req, res, next) => {
     }
 })
 
-// POST /classes/:id/students — add a single student to the class.
-router.post('/:id/students', async (req, res, next) => {
+// POST /classes/:id/students — add a single student to the class, if it has
+// room (the student cap, counted under a lock in the same transaction).
+router.post('/:id/students', rateLimit('studentAdd'), async (req, res, next) => {
     try {
         const { student_name: name } = req.body
         if (!name?.trim()) {
@@ -179,18 +214,23 @@ router.post('/:id/students', async (req, res, next) => {
         if (!cls) return res.status(404).json({ error: 'Class not found' })
 
         const trimmed = name.trim()
-        const dup     = await classDb.findStudentByName(trimmed, cls.id)
-        if (dup) return res.status(409).json({ error: `"${trimmed}" is already in this class` })
-
-        const { id } = await classDb.insertStudent(trimmed, cls.id)
-        res.status(201).json({ id, student_name: trimmed })
+        const added = await classDb.transaction(async client => {
+            const capped = studentCapError(await classDb.countStudentsForUpdate(cls.id, client), 1)
+            if (capped) return { refused: capped }
+            if (await classDb.findStudentByName(trimmed, cls.id, client)) {
+                return { refused: `"${trimmed}" is already in this class` }
+            }
+            return classDb.insertStudent(trimmed, cls.id, client)
+        })
+        if (added.refused) return res.status(409).json({ error: added.refused })
+        res.status(201).json({ id: added.id, student_name: trimmed })
     } catch (err) {
         next(err)
     }
 })
 
 // PATCH /classes/:id/students/:studentId — rename a student inside this class.
-router.patch('/:id/students/:studentId', async (req, res, next) => {
+router.patch('/:id/students/:studentId', rateLimit('studentRename'), async (req, res, next) => {
     try {
         const { student_name: newName } = req.body
         if (!newName?.trim()) {
@@ -218,7 +258,7 @@ router.patch('/:id/students/:studentId', async (req, res, next) => {
 })
 
 // DELETE /classes/:id/students/:studentId — remove a student plus their derived rows.
-router.delete('/:id/students/:studentId', async (req, res, next) => {
+router.delete('/:id/students/:studentId', rateLimit('studentDelete'), async (req, res, next) => {
     try {
         const cls = await ownedClass(req.params.id, req.user.id)
         if (!cls) return res.status(404).json({ error: 'Class not found' })

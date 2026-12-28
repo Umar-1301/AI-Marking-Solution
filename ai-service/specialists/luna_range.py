@@ -3,13 +3,19 @@
 The first stage of Luna marking (specialists/luna_pipeline.py), live and in
 the local batch. Each run is the Luna initial/lenient prompt (luna_general.py)
 on the whole essay, with no aggregator quotes. The model gives the marks; the
-range is worked out here in code: the median of the three lenient marks, one
-mark either side, clipped to the question's scale. The middle of the range is
-the saved mark; the teacher picks the final mark from the range.
+range is worked out here in code: the median of the three lenient marks plus
+LENIENCY_SHIFT, one mark either side, clipped to the question's scale. The
+middle of the range is the saved mark; the teacher picks the final mark from
+the range. "lenient_median" keeps the model's own median, before the shift.
 
 Why the lenient median: across ten earlier runs on eight teacher-marked
 scripts, a lenient-median range held the teacher's mark for 5 of 8, against
 4 of 8 for the average of both marks and 3 of 8 for the initial mark.
+
+Why the shift: in use the lenient median still read as too harsh, so the whole
+range moves up one mark (a median of 7 gives 7-8-9, not 6-7-8). The backend's
+local batch (backend/scripts/mark-luna-batch-text.mjs) checks ranges against
+this same rule.
 """
 
 import time
@@ -22,6 +28,8 @@ from luna_general import MODEL as LUNA_MODEL, mark_with_luna_general
 
 
 RUNS = 3
+# Marks added to the lenient median before the range is built.
+LENIENCY_SHIFT = 1
 # Luna's default reasoning effort. "high" was tried on 10 Dec 2026 and moved
 # the ranges by no more than run-to-run noise (still 5 of 8 in range).
 # Per-run cap.
@@ -74,14 +82,15 @@ def mark_luna_range(scheme_text: str, student_text: str, full_scheme_ocr_text: s
             return {"status": "failed", "reason": run.get("reason") or "A Luna run did not complete"}
 
     max_mark = runs[0]["max_mark"]
-    mid = _median([run["lenient_mark"] for run in runs])
+    lenient_median = _median([run["lenient_mark"] for run in runs])
+    mid = min(max_mark, lenient_median + LENIENCY_SHIFT)
     return {
         "status": "complete",
         "model": LUNA_MODEL,
         "max_mark": max_mark,
         "runs": [{field: run[field] for field in _RUN_FIELDS} for run in runs],
         "initial_median": _median([run["initial_mark"] for run in runs]),
-        "lenient_median": mid,
+        "lenient_median": lenient_median,
         "low_mark": max(0, mid - 1),
         "mid_mark": mid,
         "high_mark": min(max_mark, mid + 1),

@@ -1,34 +1,18 @@
 import express from 'express'
 import { randomUUID } from 'node:crypto'
-import multer from 'multer'
 import { fileTypeFromBuffer } from 'file-type'
 import heicConvert from 'heic-convert'
 import sharp from 'sharp'
-import fs from 'fs'
-import path from 'path'
-import { fileURLToPath } from 'url'
 import config from '../config/index.js'
 import { lessonDb, lessonUploadDb, markingDb, markingJobDb, classDb, reviewDb } from '../db/index.js'
 import { resultsReview } from '../services/resultsReview.js'
 import { classFeedbackRoute } from './classFeedback.js'
 import { pickMarkRoute } from './pickMark.js'
 import { retryMarkingRoute } from './retryMarking.js'
+import { makeMarkStudents } from './markStudents.js'
 import { teacherJobError } from '../services/jobErrors.js'
 import { teacherFacingEnvelope, teacherFacingResult } from '../services/teacherFacing.js'
-import { makeFileSecurity, validateFilename } from '../middleware/fileSecurity.js'
-import { makeValidateFile } from '../middleware/validateFile.js'
-import { getOcrFromAI, getMarkFromAIWithSchemeText } from '../services/aiService.js'
-import { sanitiseOcrText } from '../middleware/inputSecurity.js'
-import {
-    logOcrStart, logFileInfo, logAiDispatched,
-    logOcrFileType, logOcrDims, logOcrPage,
-    logOcrDone, logOcrFailed, logSchemeStored,
-} from '../logging/ocrLogger.js'
-import { generateRequestId } from '../logging/fileLogger.js'
-import {
-    logMarkStart, logBlobRetrieved, logMarkAiDispatched,
-    logMarkAiReturned, logMarkStored, logMarkFailed,
-} from '../logging/markingLogger.js'
+import { validateFilename } from '../middleware/fileSecurity.js'
 import {
     deleteStudentWork,
     downloadStudentWork,
@@ -37,34 +21,12 @@ import {
     studentUploadBlobName,
 } from '../services/blobService.js'
 import { sendStudentMarkingRequest } from '../services/queueService.js'
+import { wakeStudentMarkingRecovery } from '../services/studentMarkingRecovery.js'
 import { selectedDescriptorThreads } from '../services/descriptorThreadMap.js'
 import { checkStudentUploadPages, FileRejectedError } from '../services/fileChecks.js'
 
 const router = express.Router()
 
-// TEMP DEBUG — ad-hoc inspection of the raw AI service response, before
-// sanitizeAIResult() transforms anything. backend/.tmp/ is git-ignored.
-// Remove this block (and its one call site below) once done inspecting.
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-const DEBUG_DIR = path.join(__dirname, '..', '..', '.tmp')
-function debugDumpAiResult(label, data) {
-    try {
-        if (!fs.existsSync(DEBUG_DIR)) fs.mkdirSync(DEBUG_DIR, { recursive: true })
-        const file = path.join(DEBUG_DIR, `${label}-${Date.now()}.json`)
-        fs.writeFileSync(file, JSON.stringify(data, null, 2))
-        console.log(`[debug] raw AI result written to ${file}`)
-    } catch (err) {
-        console.error('[debug] failed to write AI result dump:', err.message)
-    }
-}
-
-const upload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 5 * 1024 * 1024 },
-})
-
-const SLOTS = [{ field: 'markScheme', label: 'Mark Scheme' }]
-const STUDENT_MARK_SLOTS = [{ field: 'studentWork', label: 'Student Work' }]
 const UPLOAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const MAX_STUDENT_UPLOAD_BYTES = 5 * 1024 * 1024
 const HEIC_TYPES = new Set(['image/heic', 'image/heif'])
@@ -98,15 +60,6 @@ function getSelectedQuestion(ocrRow) {
 
     const idx = ocrRow.selected_question_index ?? 0
     return questions[idx] ?? questions[0]
-}
-
-// Picks out the question-specific slice of structured_scheme the teacher
-// selected on the question-picker page, so only that question's AOs/bands go
-// to the LLM — not the whole paper — for multi-question mark schemes. Falls
-// back to the raw OCR text if there's no structured_scheme to parse at all.
-function resolveScheme(ocrRow) {
-    const question = getSelectedQuestion(ocrRow)
-    return question ? JSON.stringify(question) : ocrRow.ocr_text
 }
 
 // GET /lessons — all lessons belonging to the logged-in teacher, newest first.
@@ -248,9 +201,10 @@ router.patch('/:id/select-question', async (req, res, next) => {
 })
 
 // POST /lessons/:sourceLessonId/reuse — clone a previous lesson's already-
-// extracted mark scheme into a brand-new lesson for the given class. No
-// getOcrFromAI() call — the text is read back from teacher_ocr rather than
-// re-OCR'd. Only ever touches lessons/teacher_ocr (source lookup) and
+// extracted mark scheme into a brand-new lesson for the given class. No OCR —
+// the text is read back from teacher_ocr rather than re-OCR'd. New mark
+// schemes only come through the queued /lessons/mark-scheme-jobs flow; there
+// is no POST /lessons that OCRs inside the request. Only ever touches lessons/teacher_ocr (source lookup) and
 // classes (ownership checks) — never students or marking_results, since
 // this creates a new session rather than resuming the old one.
 router.post('/:sourceLessonId/reuse', async (req, res, next) => {
@@ -274,8 +228,7 @@ router.post('/:sourceLessonId/reuse', async (req, res, next) => {
             source.thread_extraction
         )
 
-        // Same has_multiple_questions computation POST / uses, so the
-        // frontend can branch on this response identically either way.
+        // Tells the frontend whether to open the question picker next.
         let parsedScheme = {}
         try { parsedScheme = source.structured_scheme ? JSON.parse(source.structured_scheme) : {} }
         catch { parsedScheme = {} }
@@ -291,117 +244,6 @@ router.post('/:sourceLessonId/reuse', async (req, res, next) => {
         next(err)
     }
 })
-
-// POST /lessons — security-check the mark scheme, OCR it, store the result.
-// Streams newline-delimited JSON so the frontend can drive a progress bar.
-router.post('/',
-    upload.fields([{ name: 'markScheme', maxCount: 1 }]),
-    makeFileSecurity(SLOTS),
-    makeValidateFile(SLOTS),
-    async (req, res) => {
-        const classId = parseInt(req.body.classId)
-        if (!classId) return res.status(400).json({ error: 'Class is required' })
-
-        const cls = await lessonDb.findClass(classId, req.user.id)
-        if (!cls) return res.status(404).json({ error: 'Class not found' })
-
-        res.setHeader('Content-Type', 'application/x-ndjson')
-        res.setHeader('Transfer-Encoding', 'chunked')
-        res.setHeader('Cache-Control', 'no-cache')
-
-        const emit = (obj) => res.write(JSON.stringify(obj) + '\n')
-        const isDev = process.env.NODE_ENV !== 'production'
-
-        if (isDev && req._securityLog?.length) {
-            emit({ type: 'security', checks: req._securityLog })
-        }
-
-        const file = req.files.markScheme[0]
-        const ocrStart = Date.now()
-
-        logOcrStart(req)
-        logFileInfo(req, 'SCHEME', file)
-        emit({ type: 'security_pass' })
-
-        try {
-            logAiDispatched(req)
-            emit({ type: 'ai_dispatched' })
-
-            const ocrResult = await getOcrFromAI(file)
-
-            const stages = ocrResult.stages ?? []
-            const meta = ocrResult.meta
-
-            if (meta) {
-                logOcrFileType(req, meta)
-                emit({ type: 'ocr_file_type', fileType: meta.file_type, pageCount: meta.page_count })
-            }
-
-            if (meta?.pages) {
-                for (const pageMeta of meta.pages) {
-                    logOcrDims(req, pageMeta)
-                    const matchingStage = stages[pageMeta.index - 1]
-                    if (matchingStage) logOcrPage(req, matchingStage, pageMeta)
-                    emit({ type: 'ocr_page', index: pageMeta.index, totalPages: meta.page_count })
-                }
-            }
-
-            logOcrDone(req, meta?.page_count ?? stages.length, meta?.total_chars ?? 0, Date.now() - ocrStart)
-
-            const lessonTitle = file.originalname.replace(/\.[^.]+$/, '')
-            const cleanOcrText = sanitiseOcrText(ocrResult.text ?? '')
-            const structuredScheme = ocrResult.structured_scheme
-                ? JSON.stringify(ocrResult.structured_scheme)
-                : ''
-            const threadExtraction = ocrResult.thread_scheme
-                ? JSON.stringify(ocrResult.thread_scheme)
-                : ''
-
-            console.log(
-                `[THREAD EXTRACTION][BACKEND] 3/5 Prepared thread extraction for SQL — characters=${threadExtraction.length}`
-            )
-
-            const lessonId = await lessonDb.createLesson(
-                lessonTitle,
-                classId,
-                file.originalname,
-                file.mimetype,
-                cleanOcrText,
-                structuredScheme,
-                threadExtraction
-            )
-            logSchemeStored(req, lessonId)
-
-            // Just enough to decide where Home.jsx navigates next — the full
-            // question list itself lives in structured_scheme (already
-            // persisted above) and is read back DB-side by SelectQuestion.jsx
-            // via GET /:id/questions, not carried through this one-time stream.
-            const parsedScheme = ocrResult.structured_scheme ?? {}
-            const hasMultipleQuestions = parsedScheme.paper_type === 'multi'
-
-            emit({
-                type: 'done',
-                data: {
-                    id: lessonId,
-                    class_id: classId,
-                    class_name: cls.class_name,
-                    has_multiple_questions: hasMultipleQuestions,
-                },
-            })
-        } catch (err) {
-            logOcrFailed(req, err)
-            emit({
-                type: 'error',
-                message: 'An unexpected error occurred',
-                detail: err.aiBody ?? err.message ?? null,
-                code: err.aiErrorCode ?? null,
-                status: err.aiStatus ?? null,
-            })
-        }
-
-        res.end()
-    }
-)
 
 // GET /lessons/:lessonId/results — all marking results for this lesson,
 // scoped to the teacher's own classes via markingDb.getResults' join.
@@ -456,7 +298,8 @@ router.put('/:lessonId/results/:studentId/mark',
 
 // POST /lessons/:lessonId/results/:studentId/retry -- see routes/retryMarking.js.
 router.post('/:lessonId/results/:studentId/retry',
-    retryMarkingRoute({ lessonDb, markingJobDb, sendStudentMarkingRequest }))
+    retryMarkingRoute({ lessonDb, markingJobDb, sendStudentMarkingRequest,
+                        wakeRecovery: wakeStudentMarkingRecovery }))
 
 // GET /lessons/:lessonId/result_presence/:studentId — true/false check for
 // whether a marking result already exists for this student in this lesson.
@@ -679,139 +522,9 @@ router.delete('/:lessonId/students/:studentId/upload', async (req, res, next) =>
     }
 })
 
-// The Mark button submits all uploaded students together, so the worker sees
-// the complete queued set when it chooses OCR batch sizes. One student works
-// through this same route.
-router.post('/:lessonId/mark-students', async (req, res, next) => {
-    const lessonId = Number(req.params.lessonId)
-    const teacherId = req.user.id
-    const studentIds = req.body?.studentIds
-    if (!Number.isSafeInteger(lessonId) || lessonId <= 0 ||
-        !Array.isArray(studentIds) || studentIds.length < 1 ||
-        studentIds.length > 200 ||
-        studentIds.some(id => !Number.isSafeInteger(id) || id <= 0) ||
-        new Set(studentIds).size !== studentIds.length) {
-        return res.status(400).json({ error: 'Provide 1 to 200 unique student IDs' })
-    }
-
-    try {
-        const scheme = await lessonDb.getOcrText(lessonId, teacherId)
-        if (!scheme) return res.status(404).json({ error: 'Lesson not found' })
-        if (!scheme.confirmed_question_text?.trim()) {
-            return res.status(409).json({ error: 'Confirm the question before submitting student work' })
-        }
-
-        const { jobs: rows, created } = await lessonDb.submitUploads(lessonId, teacherId, studentIds)
-        if (rows.length !== studentIds.length) {
-            throw new Error('Not all student marking jobs were created')
-        }
-
-        // Rows are already durable and recovery-eligible. If a send fails,
-        // the recovery scanner publishes it; the client must not resubmit.
-        for (const row of created ? rows : []) {
-            try {
-                await sendStudentMarkingRequest({
-                    jobId: row.job_id, teacherId, lessonId,
-                    studentId: row.student_id,
-                })
-                await markingJobDb.markPublished(row.job_id)
-            } catch (err) {
-                console.error(`Could not publish student marking job ${row.job_id}:`, err)
-            }
-        }
-
-        res.status(202).json({
-            ok: true,
-            jobs: rows.map(row => ({ jobId: row.job_id, studentId: row.student_id })),
-        })
-    } catch (err) {
-        if (err.status) return res.status(err.status).json({ error: err.message, studentId: err.studentId })
-        next(err)
-    }
-})
-
-// POST /lessons/:lessonId/mark-student — verify the authenticated teacher,
-// lesson, student and uploaded work, then hand the request to the marking
-// worker through Service Bus. Marking is deliberately no longer performed by
-// the HTTP request.
-router.post('/:lessonId/mark-student', async (req, res, next) => {
-    const lessonId = Number(req.params.lessonId)
-    const studentId = Number(req.body.studentId)
-    const teacherId = req.user.id
-
-    if (!Number.isSafeInteger(lessonId) || lessonId <= 0) {
-        return res.status(400).json({ error: 'Valid lesson ID is required' })
-    }
-    if (!Number.isSafeInteger(studentId) || studentId <= 0) {
-        return res.status(400).json({ error: 'Valid student ID is required' })
-    }
-
-    // No fileSecurity middleware runs on this route anymore (no file in the
-    // request body to check), so nothing else sets req._requestId — done
-    // here instead, same generator every other route's logging uses.
-    req._requestId = generateRequestId()
-    logMarkStart(req, lessonId, studentId)
-
-    // ownership of lesson id to teacher id is checked against db
-    try {
-        const ocrRow = await lessonDb.getOcrText(
-            lessonId,
-            teacherId
-        )
-        if (!ocrRow) {
-            return res.status(404).json({
-                error: 'Lesson not found'
-            })
-        }
-        if (!ocrRow.confirmed_question_text?.trim()) {
-            return res.status(409).json({ error: 'Confirm the question before submitting student work' })
-        }
-
-        const { jobs, created } = await lessonDb.submitUploads(lessonId, teacherId, [studentId])
-        const job = jobs[0]
-
-        if (created) {
-            try {
-                await sendStudentMarkingRequest({
-                    jobId: job.job_id, teacherId, lessonId, studentId,
-                })
-                await markingJobDb.markPublished(job.job_id)
-            } catch (err) {
-                // The committed row is recovery-eligible if publication fails.
-                console.error(`Could not publish student marking job ${job.job_id}:`, err)
-            }
-        }
-
-        res.status(202).json({
-            ok: true,
-            queued: true,
-            jobId: job.job_id,
-            status: 'queued',
-            requestId: req._requestId,
-            studentId,
-        })
-
-    } catch (err) {
-        logMarkFailed(req, err)
-        if (err.status) return res.status(err.status).json({ error: err.message, studentId: err.studentId })
-
-        // Preserve the structured error information supplied by aiService.
-        if (
-            err &&
-            typeof err === 'object' &&
-            ('aiStatus' in err || 'aiErrorCode' in err)
-        ) {
-            return res.status(err.aiStatus ?? 502).json({
-                error: 'Marking failed',
-                detail: err.aiBody ?? null,
-                code: err.aiErrorCode ?? null,
-            })
-        }
-
-        // Database and Blob infrastructure errors go through the central
-        // handler, which logs them without exposing internals to the browser.
-        next(err)
-    }
-})
+// POST /lessons/:lessonId/mark-students -- see routes/markStudents.js.
+router.post('/:lessonId/mark-students',
+    makeMarkStudents({ lessonDb, markingJobDb, sendStudentMarkingRequest,
+                       wakeRecovery: wakeStudentMarkingRecovery }))
 
 export default router

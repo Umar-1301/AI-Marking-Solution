@@ -56,14 +56,16 @@ class LunaRangeTests(unittest.TestCase):
         self.assertEqual(luna_range._failure_reason(caught.exception), "ValidationError")
         self.assertEqual(luna_range._failure_reason(ValueError("own message")), "own message")
 
-    def test_range_is_the_lenient_median_one_mark_either_side(self):
+    def test_range_is_one_mark_above_the_lenient_median_with_one_mark_either_side(self):
         result, calls = self.mark([luna_run(4, 6), luna_run(5, 7), luna_run(4, 6)])
 
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["model"], "gpt-6-luna")
         self.assertEqual(result["max_mark"], 15)
+        # The model's own medians are kept as they were, before the shift.
         self.assertEqual((result["initial_median"], result["lenient_median"]), (4, 6))
-        self.assertEqual((result["low_mark"], result["mid_mark"], result["high_mark"]), (5, 6, 7))
+        self.assertEqual(luna_range.LENIENCY_SHIFT, 1)
+        self.assertEqual((result["low_mark"], result["mid_mark"], result["high_mark"]), (6, 7, 8))
         self.assertNotIn("aggregator_quote_count", result)
         self.assertEqual(sorted(run["lenient_mark"] for run in result["runs"]), [6, 6, 7])
         self.assertEqual(set(result["runs"][0]), {
@@ -81,12 +83,20 @@ class LunaRangeTests(unittest.TestCase):
             self.assertTrue(0 < timeout <= 90)
 
     def test_range_is_clipped_at_the_maximum_mark(self):
+        # Median 15: the shift can't go past the maximum, so the range stays 14-15.
         result, _ = self.mark([luna_run(14, 15), luna_run(13, 13), luna_run(14, 15)])
+        self.assertEqual(result["lenient_median"], 15)
         self.assertEqual((result["low_mark"], result["mid_mark"], result["high_mark"]), (14, 15, 15))
 
-    def test_range_is_clipped_at_zero(self):
+    def test_a_median_one_below_the_maximum_moves_up_to_it(self):
+        result, _ = self.mark([luna_run(13, 14), luna_run(12, 13), luna_run(13, 14)])
+        self.assertEqual(result["lenient_median"], 14)
+        self.assertEqual((result["low_mark"], result["mid_mark"], result["high_mark"]), (14, 15, 15))
+
+    def test_a_median_of_zero_moves_up_too(self):
         result, _ = self.mark([luna_run(0, 0), luna_run(0, 1), luna_run(0, 0)])
-        self.assertEqual((result["low_mark"], result["mid_mark"], result["high_mark"]), (0, 0, 1))
+        self.assertEqual(result["lenient_median"], 0)
+        self.assertEqual((result["low_mark"], result["mid_mark"], result["high_mark"]), (0, 1, 2))
 
     def test_one_failed_run_gives_no_range(self):
         result, _ = self.mark([

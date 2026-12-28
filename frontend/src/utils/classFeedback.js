@@ -1,6 +1,31 @@
 import { feedbackResult } from './feedbackResult.js'
 import { levelOf, lunaView } from './lunaView.js'
 import { scoreView } from './scoreView.js'
+import { wordDiff } from './wordDiff.js'
+
+// The class points (backend services/classFeedback.js) as the panel draws
+// them: each example as a word diff, the same orange additions and green
+// corrections as the improvements tab (null when a point has no example), and
+// its linked questions in order.
+export function classPointsView(points) {
+  return (Array.isArray(points) ? points : []).map(point => ({
+    ...point,
+    questions: Array.isArray(point.questions) ? point.questions : [],
+    diff: point.example ? wordDiff(point.example.original, point.example.improved) : null,
+  }))
+}
+
+// The skills card's rows (backend services/classFeedback.js): each skill of
+// the mark scheme with one sentence on how the class does in it, in the
+// order sent, strongest first. Anything without a key, name and sentence is
+// left out.
+const isText = value => typeof value === 'string' && value.length > 0
+
+export function classSkillsList(skills) {
+  return (Array.isArray(skills) ? skills : [])
+    .filter(skill => isText(skill?.key) && isText(skill.label) && isText(skill.summary))
+    .map(({ key, label, summary }) => ({ key, label, summary }))
+}
 
 const SCORE_BANDS = ['0–24%', '25–49%', '50–74%', '75–100%']
 

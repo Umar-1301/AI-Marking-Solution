@@ -12,11 +12,15 @@ export function localAiOrigin(value = process.env.AI_SERVICE_URL || 'http://loca
 }
 
 const RUNS = 3
+// Marks added to the lenient median, as ai-service/specialists/luna_range.py
+// LENIENCY_SHIFT. Change both together.
+const LENIENCY_SHIFT = 1
 const isMark = (value, max) => Number.isSafeInteger(value) && value >= 0 && value <= max
 const median = marks => [...marks].sort((a, b) => a - b)[Math.floor(marks.length / 2)]
 
 // The range must be exactly what the AI service's rule gives for these runs:
-// the lenient median, one mark either side, clipped to 0 and the maximum.
+// one mark above the lenient median (kept as lenient_median, before the
+// shift), one mark either side, clipped to 0 and the maximum.
 function isValidLunaRange(result) {
     const max = result?.max_mark
     if (result?.status !== 'complete' || result.model !== 'gpt-6-luna' ||
@@ -26,8 +30,9 @@ function isValidLunaRange(result) {
             typeof run.initial_explanation === 'string' && typeof run.lenient_explanation === 'string')) {
         return false
     }
-    const mid = median(result.runs.map(run => run.lenient_mark))
-    return result.lenient_median === mid && result.mid_mark === mid &&
+    const lenientMedian = median(result.runs.map(run => run.lenient_mark))
+    const mid = Math.min(max, lenientMedian + LENIENCY_SHIFT)
+    return result.lenient_median === lenientMedian && result.mid_mark === mid &&
         result.initial_median === median(result.runs.map(run => run.initial_mark)) &&
         result.low_mark === Math.max(0, mid - 1) && result.high_mark === Math.min(max, mid + 1)
 }

@@ -18,9 +18,10 @@ import { testFlowId, traceMarkScheme } from './logging/markSchemeTrace.js'
 
 const app = express()
 
-// Trust the first hop proxy (Azure Container Apps ingress) so Express sees
-// the real client IP via X-Forwarded-For, rather than the proxy's address.
-app.set('trust proxy', 1)
+// How many proxies in front of us to trust, so req.ip is the client's IP from
+// X-Forwarded-For rather than a proxy's address. The IP limits depend on it
+// (config/index.js TRUST_PROXY_HOPS and IP_LIMITS_ENABLED).
+app.set('trust proxy', config.TRUST_PROXY_HOPS)
 
 app.use(helmet({
     contentSecurityPolicy: {
@@ -62,6 +63,14 @@ app.use((req, res, next) => {
     next()
 })
 
+// Off unless LOG_CLIENT_IP=true: shows which address Express takes as the
+// client's, to set TRUST_PROXY_HOPS before turning the IP limits on.
+if (config.LOG_CLIENT_IP) {
+    app.use('/auth', (req, _res, next) => {
+        console.log(`[client-ip] ip=${req.ip} x-forwarded-for=${req.get('x-forwarded-for') ?? ''}`)
+        next()
+    })
+}
 app.use('/auth', authRoutes)
 app.use('/classes', authenticate, inputSecurity, classRoutes)
 // The mark scheme job routes must be mounted before the general /lessons

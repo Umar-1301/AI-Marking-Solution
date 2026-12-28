@@ -2748,6 +2748,30 @@ body::after {
   color: var(--text-primary);
 }
 
+/* Between the Entra button and the password form, while both are on. */
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.auth-note {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  text-align: center;
+  margin-top: -8px;
+}
+
 /* ─── Inactivity modal ───────────────────────────── */
 
 .modal-overlay {
@@ -4756,7 +4780,8 @@ body::after {
     justify-content: space-between;
     width: 100%;
     min-height: 52px;
-    margin: -18px 0 26px;
+    /* Under the mark scheme (its box keeps 28px below it), above the students. */
+    margin: 0 0 24px;
     padding: 10px 16px;
     border: 0;
     border-radius: 11px;
@@ -5164,8 +5189,16 @@ body::after {
   }
 }
 
+/* Mobile rules: utils/viewQueries.js. The look (1024px or less, or a touch
+   tablet) versus what only phones and touch tablets get (640px or less, or a
+   touch tablet): Feedback and Review use .page on desktop, so its 760px cap
+   stays on the phone and tablet rule. */
 @media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
   .page { max-width: 760px; padding: 24px 16px 64px; }
+  .mobile-submit-success { margin: 24px 16px; }
+}
+
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .sessions-page { max-width: 760px; padding: 24px 16px 64px; }
   .sessions-grid { grid-template-columns: 1fr; }
   .sessions-card { min-height: 104px; }
@@ -5174,7 +5207,6 @@ body::after {
   .student-mark-actions { min-width: 0; }
   .student-upload-buttons { width: 100%; }
   .student-upload-btn { min-height: 38px; }
-  .mobile-submit-success { margin: 24px 16px; }
 }
 
 .annotated-section-label {
@@ -6022,7 +6054,7 @@ body::after {
 
 /* Compact navigation: centred brand with a menu on the left. Keep this
    media condition aligned with hooks/useCompactView.js. */
-@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .header-inner {
     padding: 0 16px;
   }
@@ -6159,6 +6191,10 @@ body::after {
     transition-delay: 155ms;
   }
 
+  .mobile-header-menu[data-open="true"] .mobile-menu-link:nth-child(4) {
+    transition-delay: 195ms;
+  }
+
   .mobile-menu-link:hover,
   .mobile-menu-link.active {
     color: var(--accent-2);
@@ -6173,7 +6209,7 @@ body::after {
   }
 }
 
-@media (max-width: 640px) and (prefers-reduced-motion: reduce), (max-width: 1400px) and (any-pointer: coarse) and (prefers-reduced-motion: reduce) {
+@media (max-width: 1024px) and (prefers-reduced-motion: reduce), (max-width: 1400px) and (any-pointer: coarse) and (prefers-reduced-motion: reduce) {
   .mobile-header-menu,
   .mobile-menu-link,
   .home-previous-schemes-options,
@@ -6184,7 +6220,7 @@ body::after {
 }
 
 /* Keep the new marking session as the first content on compact Home. */
-@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .home-page {
     max-width: 760px;
     padding: 12px 16px 48px;
@@ -6332,7 +6368,7 @@ body::after {
 
 /* Page title rows (Back · title · action): let the title wrap rather than
    push the action button off a phone screen. */
-@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .marking-header {
     gap: 10px;
   }
@@ -6457,7 +6493,7 @@ body::after {
   display: none;
 }
 
-@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
+@media (max-width: 1024px), (max-width: 1400px) and (any-pointer: coarse) {
   .needs-check-banner {
     flex-direction: column;
     align-items: stretch;
@@ -6466,7 +6502,11 @@ body::after {
   .needs-check-banner .review-entry-btn {
     text-align: center;
   }
+}
 
+/* Phones and touch tablets can't open Feedback (App.jsx DesktopOnlyRoute):
+   no "proceed" button, a note instead. */
+@media (max-width: 640px), (max-width: 1400px) and (any-pointer: coarse) {
   .marking-proceed-btn,
   .marking-check-count {
     display: none;
@@ -6628,10 +6668,36 @@ body::after {
   font-variant-numeric: tabular-nums;
 }
 
-.class-feedback-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+/* One row of cards that scrolls sideways and snaps to each card: the compact
+   marks card, then point cards wide enough that the first is fully in view
+   beside it with the start of the next showing, which invites a scroll. */
+.class-feedback-strip {
+  position: relative;
+  display: flex;
   gap: 12px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  padding-bottom: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-hover) transparent;
+}
+
+.class-feedback-strip > .class-feedback-card {
+  flex: 0 0 300px;
+  scroll-snap-align: start;
+}
+
+/* The row's width less the marks card (300px), two gaps (12px each) and
+   72px of the next point card. */
+.class-feedback-strip > .class-feedback-card--point {
+  flex-basis: max(360px, calc(100% - 396px));
+}
+
+.class-feedback-strip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+  border-radius: 12px;
 }
 
 .class-feedback-card {
@@ -6699,19 +6765,71 @@ body::after {
   text-align: right;
 }
 
-.class-feedback-card--insight {
-  display: flex;
-  flex-direction: column;
+/* A class point card: the point and how many essays, then its example change
+   (orange and green as in the improvements tab) beside the question to ask
+   the class. Side by side in the wide card, so it stays short. */
+.class-feedback-card--point .class-feedback-card-header { margin-top: 2px; }
+
+.class-feedback-card--point .class-feedback-card-header h4 {
+  min-width: 0;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
 }
 
-.class-feedback-insight {
-  margin: auto 0;
-  padding: 14px 0 14px 16px;
-  border-left: 3px solid var(--accent-2);
+.class-feedback-point-body {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 16px;
+  margin-top: 10px;
+}
+
+.class-feedback-point-example {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--card-raised);
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.class-feedback-point-question {
+  padding-left: 16px;
+  border-left: 1px solid var(--border);
   color: var(--text-primary);
-  font-family: 'Fraunces', Georgia, serif;
-  font-size: 1.05rem;
-  line-height: 1.48;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+/* The linked questions, numbered in the order to ask them. */
+.class-feedback-point-questions {
+  display: grid;
+  gap: 6px;
+  margin: 2px 0 0;
+  padding-left: 1.3em;
+  list-style: decimal;
+}
+
+.class-feedback-point-questions li::marker {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* No example: the question takes the whole width. */
+.class-feedback-point-question:only-child {
+  grid-column: 1 / -1;
+  padding: 0;
+  border: 0;
+}
+
+.class-feedback-point-label {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--text-muted);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .class-feedback-insight-retry button {
@@ -6729,6 +6847,43 @@ body::after {
 .class-feedback-empty {
   color: var(--text-muted);
   font-size: 0.76rem;
+  line-height: 1.45;
+}
+
+/* Skills, strongest to weakest: a plain list down a rail that fades from the
+   accent (strongest) to grey (weakest). The order and the Strongest and
+   Weakest labels carry the meaning; the rail only echoes it. No numbers. */
+.class-feedback-strip > .class-feedback-skills { flex-basis: 360px; }
+
+.class-feedback-skills .class-feedback-card-header { margin-bottom: 10px; }
+
+.class-feedback-skills-list {
+  margin: 4px 0 6px;
+  padding-left: 12px;
+  border-left: 2px solid;
+  border-image: linear-gradient(var(--accent-2), var(--text-muted)) 1;
+  list-style: none;
+}
+
+.class-feedback-skills-list li {
+  display: grid;
+  gap: 2px;
+  padding: 8px 0;
+}
+
+.class-feedback-skills-list li + li { border-top: 1px solid var(--border); }
+
+.class-feedback-skills-name {
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.class-feedback-skills-summary {
+  color: var(--text-secondary);
+  font-size: 0.78rem;
   line-height: 1.45;
 }
 
@@ -7312,7 +7467,18 @@ body::after {
 }
 
 @media (max-width: 900px) {
-  .class-feedback-grid { grid-template-columns: 1fr; }
+  /* Narrow screens: one card at a time with the next one peeking in, and the
+     example above the question in each point card. */
+  .class-feedback-strip > .class-feedback-card,
+  .class-feedback-strip > .class-feedback-card--point { flex-basis: 85%; }
+
+  .class-feedback-point-body { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+
+  .class-feedback-point-question {
+    padding: 10px 0 0;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
 
   .class-feedback-header {
     align-items: flex-start;
@@ -7495,8 +7661,22 @@ body::after {
   text-underline-offset: 4px;
 }
 
+/* A spelling, punctuation, capital-letter or mix-up correction: green with a
+   dotted underline, so it reads apart from an orange addition (solid
+   underline) without relying on colour alone. */
+.luna-fix {
+  background: var(--success-bg);
+  color: var(--text-primary);
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--success);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+}
+
 .luna-cut { color: var(--text-muted); text-decoration: line-through; }
 .luna-cut + .luna-add { margin-left: 0.25em; }
+.luna-cut + .luna-fix { margin-left: 0.15em; }
 
 .luna-change-number {
   display: inline-flex;

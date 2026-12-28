@@ -19,8 +19,9 @@ const lunaRange = {
         initial_mark: initial, lenient_mark: lenient,
         initial_explanation: 'Initial view.', lenient_explanation: 'Lenient view.',
     })),
+    // The range is one mark above the lenient median (ai-service luna_range.LENIENCY_SHIFT).
     initial_median: 4, lenient_median: 6,
-    low_mark: 5, mid_mark: 6, high_mark: 7,
+    low_mark: 6, mid_mark: 7, high_mark: 8,
 }
 
 const aggregation = {
@@ -55,7 +56,7 @@ test('local Luna batch uses the experimental route and returns the Luna range', 
     })
     assert.deepEqual(calls, ['http://127.0.0.1:8000/experimental/luna-batch-mark'])
     assert.deepEqual([result.luna_range.low_mark, result.luna_range.mid_mark, result.luna_range.high_mark],
-        [5, 6, 7])
+        [6, 7, 8])
     assert.equal('luna_general' in result, false)
 })
 
@@ -79,11 +80,25 @@ test('a range clipped at the maximum mark is accepted', async () => {
         low_mark: 14, mid_mark: 15, high_mark: 15,
     }))
     assert.deepEqual([result.luna_range.low_mark, result.luna_range.high_mark], [14, 15])
+
+    // Median 14 moves up to the maximum: 14-15-15.
+    const nearTop = [[13, 14], [12, 13], [13, 14]].map(([initial, lenient]) => ({
+        ...lunaRange.runs[0], initial_mark: initial, lenient_mark: lenient,
+    }))
+    const moved = await markLunaBatchText('Student answer', schemeRow, respondWith({
+        ...lunaRange, runs: nearTop, initial_median: 13, lenient_median: 14,
+        low_mark: 14, mid_mark: 15, high_mark: 15,
+    }))
+    assert.deepEqual([moved.luna_range.low_mark, moved.luna_range.mid_mark], [14, 15])
 })
 
-test('a range that is not the lenient median one either side, or has fewer than three runs, is refused', async () => {
+test('a range that is not one above the lenient median, or has fewer than three runs, is refused', async () => {
+    // The rule before the shift: the lenient median itself, one either side.
     await assert.rejects(markLunaBatchText('Student answer', schemeRow, respondWith({
-        ...lunaRange, lenient_median: 7, low_mark: 6, mid_mark: 7, high_mark: 8,
+        ...lunaRange, low_mark: 5, mid_mark: 6, high_mark: 7,
+    })), /invalid comparison result/)
+    await assert.rejects(markLunaBatchText('Student answer', schemeRow, respondWith({
+        ...lunaRange, lenient_median: 7, low_mark: 7, mid_mark: 8, high_mark: 9,
     })), /invalid comparison result/)
     await assert.rejects(markLunaBatchText('Student answer', schemeRow,
         respondWith({ ...lunaRange, runs: lunaRange.runs.slice(0, 2) })), /invalid comparison result/)
@@ -95,7 +110,7 @@ test('the batch only talks to a localhost AI service', () => {
 })
 
 test('the batch table shows the range with its middle mark', () => {
-    assert.equal(lunaRangeCell(lunaRange), '5–7 (mid 6)')
+    assert.equal(lunaRangeCell(lunaRange), '6–8 (mid 7)')
     assert.equal(lunaRangeCell({ ...lunaRange, low_mark: 14, mid_mark: 15, high_mark: 15 }), '14–15 (mid 15)')
 })
 
@@ -115,7 +130,7 @@ test('a malformed aggregator result is kept as failed so the student is not lost
         status: 'complete', result: { evidence: [{ quote: '', thread_ids: [] }] },
     }))
     assert.deepEqual(result.aggregation, { status: 'failed', reason: 'Invalid aggregation result' })
-    assert.equal(result.luna_range.mid_mark, 6)
+    assert.equal(result.luna_range.mid_mark, 7)
 })
 
 test('aggregator quotes must carry thread IDs, not descriptor levels', async () => {

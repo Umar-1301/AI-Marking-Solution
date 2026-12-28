@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
+import { COMPACT_VIEW_QUERY } from '../utils/viewQueries'
 
-// Phones at any orientation and touch tablets (including 13-inch iPads in
-// landscape) use the upload-focused interface. Match index.css exactly.
-export const COMPACT_VIEW_QUERY = '(max-width: 640px), (max-width: 1400px) and (any-pointer: coarse)'
-
+// True on phones and touch tablets (including 13-inch iPads in landscape):
+// the upload-focused app, without Create Class, Feedback and Review. A narrow
+// laptop window looks like the mobile app (MOBILE_LAYOUT_QUERY, index.css)
+// but keeps every page, so this stays false there. See utils/viewQueries.js.
 export default function useCompactView() {
   const [isCompact, setIsCompact] = useState(() => window.matchMedia(COMPACT_VIEW_QUERY).matches)
 

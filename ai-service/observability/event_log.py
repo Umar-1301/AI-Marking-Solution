@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from observability.local_capture import local_capture_enabled
+
 logger = logging.getLogger("ai-service")
 logger.setLevel(logging.INFO)
 _mark_scheme_context: ContextVar[tuple[str, str, str] | None] = ContextVar(
@@ -208,7 +210,10 @@ def log_descriptor_integrity_comparison(
 
 
 def _write_descriptor_debug(label: str, payload: dict) -> None:
-    """Keep detailed comparisons in the local debug file, off the console."""
+    """Keep detailed comparisons in the local debug file, off the console.
+    Local only: nothing is written unless LOCAL_CAPTURE_ENABLED is "true"."""
+    if not local_capture_enabled():
+        return
     rendered_payload = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
     try:
         with _DESCRIPTOR_DEBUG_LOG_PATH.open("a", encoding="utf-8") as debug_file:

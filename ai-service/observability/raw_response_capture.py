@@ -1,4 +1,8 @@
-"""Keep unmodified model and OCR responses for local diagnosis."""
+"""Keep unmodified model and OCR responses for local diagnosis.
+
+These hold pupils' work, so nothing is saved unless LOCAL_CAPTURE_ENABLED is
+"true" (observability/local_capture.py), which only a local .env sets.
+"""
 
 import json
 import os
@@ -7,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from observability.event_log import logger
+from observability.local_capture import local_capture_enabled
 
 
 RAW_DATA_DIR = Path(__file__).resolve().parents[1] / "raw data"
@@ -17,6 +22,8 @@ def save_raw_student_ocr_response(
     raw_ocr: dict,
 ) -> Path | None:
     """Save both Datalab student-OCR outputs before either is consumed."""
+    if not local_capture_enabled():
+        return None
     captured_at = datetime.now(timezone.utc)
     record = {
         "captured_at_utc": captured_at.isoformat(),
@@ -50,6 +57,8 @@ def save_raw_final_marking_response(
     finish_reason: str | None = None,
 ) -> Path | None:
     """Save the model text before application validation or worker sanitisation."""
+    if not local_capture_enabled():
+        return None
     if not isinstance(raw_content, str):
         logger.warning("[FINAL MARKING] Raw response content was unavailable to save")
         return None

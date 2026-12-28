@@ -103,7 +103,7 @@ export async function checkAndCleanFile({ fileName, mimeType, buffer }) {
     if (!Buffer.isBuffer(buffer)) throw new FileRejectedError('The file is empty')
     checkDeclaredFile({ fileName, mimeType, size: buffer.length })
 
-    // Same rule as middleware/validateFile.js and the worker: the content
+    // Same rule as the worker (workers/security/validateFile.js): the content
     // must be an allowed type and must be the type it was declared as.
     const detected = await fileTypeFromBuffer(buffer)
     if (!detected || detected.mime !== mimeType) {
