@@ -398,6 +398,23 @@ export async function deleteStudent(classId, studentId) {
 // attaches the httpOnly aimira_token cookie automatically.
 // The token never touches JavaScript — it is set and cleared by the backend.
 
+// Which ways to sign in are switched on: { entra, password }.
+export async function getAuthMethods() {
+    const response = await fetch(`${API_BASE}/auth/methods`, { credentials: 'include' })
+    if (!response.ok) throw new Error('Unable to connect to the server')
+    return response.json()
+}
+
+// The teacher the session cookie belongs to, or null if nobody is signed in.
+// Throws if the backend can't be reached, so a stored user isn't dropped
+// just because the network blinked.
+export async function getSession() {
+    const response = await fetch(`${API_BASE}/auth/session`, { credentials: 'include' })
+    if (response.status === 401) return null
+    if (!response.ok) throw new Error('Unable to connect to the server')
+    return (await response.json()).user
+}
+
 export async function refreshSession() {
     const response = await fetch(`${API_BASE}/auth/refresh`, {
         method: 'POST',

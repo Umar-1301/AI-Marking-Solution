@@ -1,31 +1,60 @@
 import express from 'express'
-import jwt from 'jsonwebtoken'
 import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
-import { findByEmail, createUser, verifyPassword } from '../data/users.js'
+import { findByEmail, createUser, verifyPassword, hashEmail } from '../data/users.js'
 import { sanitiseString, MAX_STRING_LENGTH } from '../middleware/inputSecurity.js'
 import config from '../config/index.js'
-import { limitDb } from '../db/index.js'
+import { limitDb, teacherDb } from '../db/index.js'
 import { sendLimit } from '../middleware/rateLimit.js'
 import { LimitError, hashedSubject } from '../services/limits.js'
 import { makeLoginLimits } from '../services/loginLimits.js'
+import { makeEntraClient } from '../services/entraAuth.js'
+import { SESSION_COOKIE, clearSession, issueSession, renewableSession, verifiedSession } from '../services/session.js'
+import { makeEntraAuthRoutes, takeSigninResult } from './entraAuth.js'
 
 const router = express.Router()
 
-const TOKEN_EXPIRY = '1h'
+// The session cookie itself is built in services/session.js, the same way
+// whichever way the teacher signed in.
 
-// Cookie issued with every token — httpOnly keeps it off the JavaScript heap.
-// secure:true requires HTTPS, but browsers treat http://localhost as a secure
-// context, so this also works for local dev. sameSite:lax gives CSRF
-// protection while allowing top-level navigations — frontend and backend sit
-// behind the same domain, so this is also a same-site request either way.
-const COOKIE_OPTIONS = {
-    httpOnly: true,
-    secure: true,
-    sameSite: 'lax',
-    maxAge: 60 * 60 * 1000, // 1 hour — mirrors JWT TTL
-    path: '/',
+// ─── Entra sign-in (ENTRA_ENABLED) ──────────────────────────────────────────
+// Nothing is fetched from Entra until a teacher starts signing in.
+const entra = config.ENTRA && makeEntraAuthRoutes({
+    client: makeEntraClient({
+        issuer: config.ENTRA.ISSUER,
+        clientId: config.ENTRA.CLIENT_ID,
+        clientSecret: config.ENTRA.CLIENT_SECRET,
+        redirectUri: config.ENTRA.REDIRECT_URI,
+        postLogoutRedirectUri: config.ENTRA.POST_LOGOUT_REDIRECT_URI,
+    }),
+    resolveEntraTeacher: teacherDb.resolveEntraTeacher,
+    hashEmail,
+    redirectUri: config.ENTRA.REDIRECT_URI,
+})
+
+// ─── Password sign-in and sign-up (PASSWORD_LOGIN_ENABLED) ──────────────────
+// Read per request, so the routes answer 404 as soon as it is switched off.
+// Sign-up is also closed whenever Entra is on: it never checks that the
+// person owns the email they give, so with both open someone could sign up
+// with a teacher's email first and block that teacher's Entra sign-in. New
+// accounts then only come through Entra, which checks the email with a code.
+const passwordSignupOpen = () => config.PASSWORD_LOGIN_ENABLED && !config.ENTRA
+
+function passwordLoginOn(_req, res, next) {
+    if (config.PASSWORD_LOGIN_ENABLED) return next()
+    return res.status(404).json({ error: 'Not found' })
+}
+
+function passwordSignupOn(_req, res, next) {
+    if (passwordSignupOpen()) return next()
+    return res.status(404).json({ error: 'Not found' })
+}
+
+// Sign-in pages and session reads must never be cached.
+function noStore(_req, res, next) {
+    res.set('Cache-Control', 'no-store')
+    next()
 }
 
 // ─── Sign-up and sign-in limits (config/limits.js) ──────────────────────────
@@ -53,16 +82,35 @@ function isValidEmail(email) {
     return email.length <= 254 && EMAIL_REGEX.test(email)
 }
 
-function signToken(user) {
-    return jwt.sign(
-        { id: user.id, name: user.name },
-        config.JWT_SECRET,
-        { algorithm: 'HS256', expiresIn: TOKEN_EXPIRY }
-    )
+// GET /auth/methods — which ways in the login and sign-up pages should offer,
+// and why the last Entra sign-in was refused, if it was (read once).
+router.get('/methods', noStore, (req, res) => {
+    res.json({
+        entra: Boolean(config.ENTRA),
+        password: config.PASSWORD_LOGIN_ENABLED,
+        passwordSignup: passwordSignupOpen(),
+        signinResult: takeSigninResult(req, res),
+    })
+})
+
+// GET /auth/session — the signed-in teacher, from the session cookie. The
+// page uses it on load: after the return from Entra, and to replace a
+// teacher it remembers from an earlier visit with the one actually signed in.
+router.get('/session', noStore, (req, res) => {
+    const session = verifiedSession(req.cookies?.[SESSION_COOKIE])
+    if (!session) return res.status(401).json({ error: 'Not signed in' })
+    res.json({ user: { id: session.id, name: session.name } })
+})
+
+if (entra) {
+    // GET /auth/login — to Entra's sign-in page (?signup=1: its sign-up page).
+    router.get('/login', noStore, entra.login)
+    // GET /auth/callback — back from Entra.
+    router.get('/callback', noStore, entra.callback)
 }
 
 // POST /auth/signup
-router.post('/signup', async (req, res, next) => {
+router.post('/signup', passwordSignupOn, async (req, res, next) => {
     try {
         const { name: rawName, email, password, confirmPassword } = req.body
 
@@ -108,17 +156,17 @@ router.post('/signup', async (req, res, next) => {
             return res.status(400).json({ error: 'Unable to create account. Please check your details.' })
         }
 
-        const user = await createUser({ name: name.trim(), email, password })
-        const token = signToken(user)
+        const created = await createUser({ name: name.trim(), email, password })
+        const user = issueSession(res, { ...created, method: 'password' })
 
-        res.status(201).cookie('aimira_token', token, COOKIE_OPTIONS).json({ user })
+        res.status(201).json({ user })
     } catch (err) {
         next(err)
     }
 })
 
 // POST /auth/login
-router.post('/login', async (req, res, next) => {
+router.post('/login', passwordLoginOn, async (req, res, next) => {
     try {
         const { email, password } = req.body
 
@@ -140,8 +188,9 @@ router.post('/login', async (req, res, next) => {
             return res.status(401).json({ error: 'Invalid email or password' })
         }
 
+        // A teacher who joined through Entra has no password here.
         const record = await findByEmail(email)
-        if (!record) {
+        if (!record || !record.password_hash) {
             return res.status(401).json({ error: 'Invalid email or password' })
         }
 
@@ -152,39 +201,34 @@ router.post('/login', async (req, res, next) => {
 
         await loginLimits.succeed(begun.attempt)
 
-        const user = { id: record.id, name: record.name }
-        const token = signToken(user)
+        const user = issueSession(res, { id: record.id, name: record.name, method: 'password' })
 
-        res.cookie('aimira_token', token, COOKIE_OPTIONS).json({ user })
+        res.json({ user })
     } catch (err) {
         next(err)
     }
 })
 
-// POST /auth/refresh
-// Reads the httpOnly cookie (sent automatically by the browser).
-// Verifies the signature with ignoreExpiration:true so a just-expired token
-// can be exchanged for a fresh one without re-entering credentials.
-// A tampered or entirely absent token is rejected.
+// POST /auth/refresh — "Stay logged in". A correctly signed session, even
+// one that has just expired, is exchanged for a fresh one, but only within
+// 12 hours of signing in (services/session.js renewableSession): the sign-in
+// time and method carry over, so the 12 hours never restart. Sessions from
+// before the sign-in time was recorded must sign in again.
 router.post('/refresh', (req, res) => {
-    const token = req.cookies?.aimira_token
-    if (!token) {
-        return res.status(401).json({ error: 'No token provided' })
+    const session = renewableSession(req.cookies?.[SESSION_COOKIE])
+    if (!session) {
+        return res.status(401).json({ error: 'Please sign in again' })
     }
-
-    try {
-        const decoded = jwt.verify(token, config.JWT_SECRET, { algorithms: ['HS256'], ignoreExpiration: true })
-        const newToken = signToken({ id: decoded.id, name: decoded.name })
-        const user = { id: decoded.id, name: decoded.name }
-        res.cookie('aimira_token', newToken, COOKIE_OPTIONS).json({ user })
-    } catch {
-        return res.status(401).json({ error: 'Invalid token — cannot refresh' })
-    }
+    const user = issueSession(res, { id: session.id, name: session.name, method: session.method }, session.authTime)
+    res.json({ user })
 })
 
-// POST /auth/logout — clears the httpOnly cookie server-side
-router.post('/logout', (_req, res) => {
-    res.clearCookie('aimira_token', { path: '/' }).json({ ok: true })
+// POST /auth/logout — clears the session cookie. With Entra on, an Entra
+// session's reply also carries Entra's sign-out address, which the page
+// visits so a shared computer is left signed out there too.
+router.post('/logout', entra ? entra.logout : (_req, res) => {
+    clearSession(res)
+    res.json({ ok: true })
 })
 
 export default router

@@ -234,6 +234,37 @@ export const teacherDb = {
             textParam('emailHash', 64, emailHash),
             textParam('passwordHash', 100, passwordHash),
         ])).recordset[0],
+
+    // The teacher for an Entra External ID account (routes/entraAuth.js), in
+    // one transaction under update locks, so two first sign-ins at once make
+    // one teacher: the teacher with this Entra id, else a new teacher with no
+    // password. The name is set only when the teacher is created.
+    //
+    // A teacher is never found by email. The old password sign-up never
+    // checked that the person owned the email they gave, so someone could
+    // sign up with a teacher's email and a password of their own; linking
+    // the real teacher to that row would let them into everything the
+    // teacher adds. An email already used by any other teacher is refused.
+    // -> { teacher: { id, name }, outcome: 'existing' | 'created' } | { conflict: true }
+    resolveEntraTeacher: async ({ oid, emailHash, name }) => inTransaction(async transaction => {
+        const params = [textParam('oid', 36, oid), textParam('emailHash', 64, emailHash)]
+        const byOid = (await exec(transaction, `
+            SELECT id, name FROM dbo.teachers WITH (UPDLOCK, HOLDLOCK) WHERE entra_oid = @oid
+        `, params)).recordset[0]
+        if (byOid) return { teacher: byOid, outcome: 'existing' }
+
+        const emailInUse = (await exec(transaction, `
+            SELECT 1 AS taken FROM dbo.teachers WITH (UPDLOCK, HOLDLOCK) WHERE email_hash = @emailHash
+        `, params)).recordset[0]
+        if (emailInUse) return { conflict: true }
+
+        const created = (await exec(transaction, `
+            INSERT INTO dbo.teachers (name, email_hash, entra_oid)
+            OUTPUT INSERTED.id, INSERTED.name
+            VALUES (@name, @emailHash, @oid)
+        `, [...params, textParam('name', 100, name)])).recordset[0]
+        return { teacher: created, outcome: 'created' }
+    }),
 }
 
 // Lessons are always joined through their class so teacher ownership remains

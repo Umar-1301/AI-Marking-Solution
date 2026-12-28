@@ -2748,6 +2748,30 @@ body::after {
   color: var(--text-primary);
 }
 
+/* Between the Entra button and the password form, while both are on. */
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.auth-note {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  text-align: center;
+  margin-top: -8px;
+}
+
 /* ─── Inactivity modal ───────────────────────────── */
 
 .modal-overlay {

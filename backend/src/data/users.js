@@ -9,7 +9,8 @@ const NAME_MAX    = 100
 const { PASSWORD_PEPPER, EMAIL_PEPPER } = config
 
 // Emails use HMAC-SHA256 (deterministic) so login lookup remains possible.
-function hashEmail(email) {
+// Entra sign-in stores it too, so an email can belong to only one teacher.
+export function hashEmail(email) {
     return createHmac('sha256', EMAIL_PEPPER).update(email.toLowerCase()).digest('hex')
 }
 
